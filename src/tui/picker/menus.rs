@@ -92,6 +92,7 @@ impl App {
                 |command| match command {
                     "effort" | "thinking" => self.effort_choices.clone(),
                     "swarm" => swarm_choices(),
+                    "route" | "routes" | "agents" => Vec::new(),
                     "mode" => mode_choices(),
                     "verbosity" => verbosity_choices(),
                     _ => Vec::new(),
@@ -104,6 +105,7 @@ impl App {
             &self.entries,
             |command| match command {
                 "model" => self.model_choices.clone(),
+                "route" | "routes" | "agents" => Vec::new(),
                 "effort" | "thinking" => self.effort_choices.clone(),
                 "theme" => self.theme_choices.clone(),
                 "swarm" => swarm_choices(),

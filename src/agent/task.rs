@@ -23,15 +23,15 @@ pub(crate) fn task_agent(
         .and_then(|message| message["content"].as_str().map(str::to_string))
         .unwrap_or_default();
 
-    let session = Session::task(&ctx.spill_dir, number)?;
+    let session = Session::task(&ctx.spill_dir(), number)?;
     let controls = Controls {
         steer: Rc::default(),
 
         plan: Rc::default(),
-        swarm: Rc::default(),
-
         verbosity: Rc::default(),
         mode: Rc::default(),
+        changed: Rc::default(),
+        end_thinking: Rc::default(),
         skydive: Rc::default(),
         goal: Rc::default(),
         interactive: false,
@@ -47,13 +47,14 @@ pub(crate) fn task_agent(
     };
     let mut agent = Agent::begin(
         (*client).clone(),
-        &ctx.cwd,
+        &ctx.cwd(),
         &system,
         (*aside.tools).clone(),
         settings,
         controls,
         sink,
         session,
+        Rc::default(),
     )?;
 
     agent.backup = aside.backup.clone();

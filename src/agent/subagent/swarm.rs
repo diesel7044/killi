@@ -1,5 +1,6 @@
 use crate::swarm;
 
+use super::crew::Children;
 use super::group::{Step, steered};
 use super::*;
 
@@ -25,7 +26,7 @@ impl Agent {
         self.tool_start(
             id,
             "agent_swarm",
-            &tools::summary("agent_swarm", &args, &self.ctx.cwd),
+            &tools::summary("agent_swarm", &args, &self.ctx.cwd()),
         );
         let before = self
             .hook(
@@ -61,6 +62,8 @@ impl Agent {
             .unwrap_or("swarm")
             .to_string();
         let items: Vec<String> = prompts.iter().map(|(item, _)| item.clone()).collect();
+        let kind = args["type"].as_str();
+        let private_data = args["private_data"].as_bool().unwrap_or(false);
         let mut jobs = Vec::new();
         for (n, (_, prompt)) in prompts.into_iter().enumerate() {
             let slot = Slot {
@@ -71,6 +74,8 @@ impl Agent {
                 &format!("{description} #{}", n + 1),
                 Some(slot),
                 prompt,
+                kind,
+                private_data,
             ));
         }
 
@@ -140,14 +145,54 @@ impl Agent {
         }
         let children = crew.finish();
         let logs = unrun_logs(logs, &children.unrun);
+        if let Some(reduced) = self
+            .reduce_if_needed(&description, kind, private_data, &items, &children)
+            .await
+        {
+            return (reduced, Some(args));
+        }
         let report = swarm::report(
             &self.ctx,
             &items,
             &children.outputs,
             &logs,
-            MAX_RESULT_BYTES,
+            max_result_bytes(),
         );
         (report, Some(args))
+    }
+
+    async fn reduce_if_needed(
+        &mut self,
+        description: &str,
+        kind: Option<&str>,
+        private_data: bool,
+        items: &[String],
+        children: &Children,
+    ) -> Option<tools::Output> {
+        if !swarm::needs_reduction(&children.outputs) {
+            return None;
+        }
+        let full = swarm::report(&self.ctx, items, &children.outputs, &[], max_result_bytes());
+        let full_path = tools::spill(&self.ctx, "swarm", &full.text);
+        let brief = swarm::reducer_prompt(&self.ctx, items, &children.outputs);
+        let job = self.child(
+            &format!("{description} reports"),
+            None,
+            false,
+            brief,
+            kind,
+            private_data,
+        );
+        let child = match job {
+            Ok(child) => child,
+            Err(_) => return None,
+        };
+        let done = tag(0, Ok(child), self.ctx.clone()).await;
+        if done.output.is_error {
+            return None;
+        }
+        let joined = self.child_ended(done.output, done.stats.as_ref());
+        Some(swarm::joined_report(&joined.text, full_path.as_deref()))
     }
 
     fn move_swarm(
@@ -239,7 +284,7 @@ pub(in crate::agent) fn swarm_work(
                 &items,
                 &outputs,
                 &logs,
-                MAX_RESULT_BYTES,
+                max_result_bytes(),
             ))
         })
     };
@@ -256,7 +301,7 @@ pub(in crate::agent) fn swarm_work(
         }
         let children = crew.finish();
         let logs = unrun_logs(logs, &children.unrun);
-        let report = swarm::report(&ctx, &items, &children.outputs, &logs, MAX_RESULT_BYTES);
+        let report = swarm::report(&ctx, &items, &children.outputs, &logs, max_result_bytes());
         (report, spent.take())
     });
     (work, partial)

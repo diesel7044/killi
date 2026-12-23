@@ -15,7 +15,7 @@ impl Agent {
                     self.tool_start(
                         id,
                         &call.name,
-                        &tools::summary(&call.name, &args, &self.ctx.cwd),
+                        &tools::summary(&call.name, &args, &self.ctx.cwd()),
                     );
                     if let Some(path) = args["path"].as_str() {
                         self.touched(tools::resolve(&self.ctx, path));
@@ -75,7 +75,7 @@ impl Agent {
         self.tool_start(
             id,
             &call.name,
-            &tools::summary(&call.name, &args, &self.ctx.cwd),
+            &tools::summary(&call.name, &args, &self.ctx.cwd()),
         );
         let before = self
             .hook(
@@ -96,6 +96,9 @@ impl Agent {
             && let Some(cwd) = args["cwd"].as_str().filter(|cwd| !cwd.is_empty())
         {
             self.touched(tools::resolve(&self.ctx, cwd));
+        }
+        if let Some(text) = super::super::leftovers::hold(&mut self.ctx.opened.borrow_mut(), call) {
+            return neutralized(tools::Output::ok(text));
         }
         let mut output = self.dispatch(call, &args).await;
         self.post_hook(&call.name, &args, &mut output).await;
@@ -122,6 +125,9 @@ impl Agent {
         }
         if let Some(output) = self.unanswered_wait(call, &args) {
             return output;
+        }
+        if call.name == tools::route::PROJECT {
+            return self.project(&args);
         }
         if let Some(id) = self.background_id(&args) {
             match self.route(&call.name) {
@@ -181,6 +187,7 @@ impl Agent {
                 }
                 output
             }
+            tools::route::Route::Recall => tools::recall::run(&self.session.log_path, &args),
             tools::route::Route::AskUserQuestion => self.ask(&args).await,
             tools::route::Route::Advisor => self.consult_advisor().await,
             tools::route::Route::ExitPlanMode => self.exit_plan(&args).await,

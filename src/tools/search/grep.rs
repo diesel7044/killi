@@ -50,13 +50,13 @@ impl SkippedLarge {
         }
     }
 
-    fn note(&self) -> Option<String> {
+    fn note(&self, file_bytes: u64) -> Option<String> {
         (self.count > 0).then(|| {
             format!(
                 "Skipped {} file{} over {} MB: {}{} — search them with bash (`rg`/`grep`).",
                 self.count,
                 if self.count == 1 { "" } else { "s" },
-                MAX_FILE_SIZE / (1024 * 1024),
+                file_bytes / (1024 * 1024),
                 self.examples.join(", "),
                 if self.count > self.examples.len() {
                     " …"
@@ -148,10 +148,10 @@ impl Block {
         }
     }
 
-    fn flush(&mut self, out: &mut String) -> Result<(), Stop> {
-        if out.len() + self.text.len() > MAX_BYTES {
+    fn flush(&mut self, out: &mut String, max_bytes: usize) -> Result<(), Stop> {
+        if out.len().saturating_add(self.text.len()) > max_bytes {
             for line in self.text.split_inclusive('\n') {
-                if out.len() + line.len() > MAX_BYTES {
+                if out.len().saturating_add(line.len()) > max_bytes {
                     break;
                 }
                 out.push_str(line);
@@ -164,13 +164,18 @@ impl Block {
     }
 }
 
-fn flush_pending(pending: &mut Option<Pending>, out: &mut String) -> Result<(), Stop> {
+fn flush_pending(
+    pending: &mut Option<Pending>,
+    out: &mut String,
+    bytes_cap: usize,
+) -> Result<(), Stop> {
     let Some(mut chunk) = pending.take() else {
         return Ok(());
     };
-    chunk.block.flush(out)
+    chunk.block.flush(out, bytes_cap)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn stream_content(
     reader: &mut impl BufRead,
     regex: &Regex,
@@ -179,6 +184,7 @@ pub(super) fn stream_content(
     path: &str,
     out: &mut String,
     matches: &mut usize,
+    bytes_cap: usize,
 ) -> io::Result<FileResult> {
     let mut buf = Vec::new();
     let mut previous: VecDeque<PreviousLine> = VecDeque::new();
@@ -225,19 +231,22 @@ pub(super) fn stream_content(
                             chunk.block.line(path, prev);
                         }
                         chunk.block.line(path, &line);
-                        chunk.to = chunk.to.max(number + context);
+                        chunk.to = chunk.to.max(number.saturating_add(context));
                         printed = Some(printed.map_or(chunk.to, |p| p.max(chunk.to)));
                     } else {
-                        if let Err(failed) = flush_pending(&mut pending, out) {
+                        if let Err(failed) = flush_pending(&mut pending, out, bytes_cap) {
                             stop = Some(failed);
                             break;
                         }
                         let from = number
                             .saturating_sub(context)
-                            .max(printed.map_or(0, |p| p + 1));
-                        let to = number + context;
+                            .max(printed.map_or(0, |p| p.saturating_add(1)));
+                        let to = number.saturating_add(context);
                         let mut chunk = Block::new();
-                        if context > 0 && printed.is_some_and(|p| from > p + 1) && from <= to {
+                        if context > 0
+                            && printed.is_some_and(|p| from > p.saturating_add(1))
+                            && from <= to
+                        {
                             chunk.separator();
                         }
                         for prev in previous.iter().filter(|prev| prev.number >= from) {
@@ -270,7 +279,7 @@ pub(super) fn stream_content(
         if pending
             .as_ref()
             .is_some_and(|chunk| !matched && number > chunk.to)
-            && let Err(failed) = flush_pending(&mut pending, out)
+            && let Err(failed) = flush_pending(&mut pending, out, bytes_cap)
         {
             return Ok(FileResult {
                 matches: 0,
@@ -279,7 +288,7 @@ pub(super) fn stream_content(
         }
         number += 1;
     }
-    if let Err(failed) = flush_pending(&mut pending, out) {
+    if let Err(failed) = flush_pending(&mut pending, out, bytes_cap) {
         stop = Some(failed);
     } else if stop_after_pending {
         stop = Some(Stop::Limit);
@@ -308,17 +317,32 @@ fn stream_matches(
     })
 }
 
-fn stop_note(stop: Stop, limit: usize) -> String {
+fn stop_note(stop: Stop, limit: usize, bytes_cap: usize) -> String {
     match stop {
+        Stop::Limit if limit == crate::limits::NO_LIMIT_COUNT => {
+            "no more matches fit; refine the pattern or path.".to_string()
+        }
         Stop::Limit => format!(
             "{limit} matches limit reached; use limit={} for more or refine the pattern.",
-            limit * 2
+            limit.saturating_mul(2)
         ),
-        Stop::Bytes => "50KB limit reached; refine the pattern or path.".into(),
+        Stop::Bytes => format!(
+            "{}KB limit reached; refine the pattern or path.",
+            bytes_cap / 1024
+        ),
     }
 }
 
 pub(super) fn grep_blocking(cwd: &Path, root: &Path, args: &Value) -> Output {
+    grep_with(cwd, root, args, SearchLimits::configured())
+}
+
+#[cfg(test)]
+pub(super) fn grep_upstream(cwd: &Path, root: &Path, args: &Value) -> Output {
+    grep_with(cwd, root, args, SearchLimits::UPSTREAM)
+}
+
+fn grep_with(cwd: &Path, root: &Path, args: &Value, caps: SearchLimits) -> Output {
     let Some(pattern) = args.get("pattern").and_then(Value::as_str) else {
         return Output::error("grep needs `pattern`.");
     };
@@ -339,7 +363,15 @@ pub(super) fn grep_blocking(cwd: &Path, root: &Path, args: &Value) -> Output {
         _ => Mode::Content,
     };
     let context = super::uint(args, "context").map_or(0, |c| c.min(MAX_CONTEXT) as usize);
-    let limit = super::uint(args, "limit").map_or(DEFAULT_MATCHES, |l| l.max(1) as usize);
+    let limit = super::uint(args, "limit").map_or(caps.matches, |l| {
+        usize::try_from(l.max(1)).unwrap_or(usize::MAX)
+    });
+    let (max_bytes, max_file_size, max_scan_files, max_scan_bytes) = (
+        caps.output_bytes,
+        caps.file_bytes,
+        caps.scan_files,
+        caps.scan_bytes,
+    );
     let walk = match walker(root, args.get("glob").and_then(Value::as_str)) {
         Ok(walk) => walk,
         Err(message) => return Output::error(message),
@@ -351,6 +383,7 @@ pub(super) fn grep_blocking(cwd: &Path, root: &Path, args: &Value) -> Output {
     let mut notes = Vec::new();
     let mut errors = SearchErrors::default();
     let mut skipped = SkippedLarge::default();
+    let mut dataless = super::SkippedDataless::default();
     let mut scanned_files = 0;
     let mut scanned_bytes = 0_u64;
     let mut scan_limited = false;
@@ -373,12 +406,16 @@ pub(super) fn grep_blocking(cwd: &Path, root: &Path, args: &Value) -> Output {
                 continue;
             }
         };
-        if metadata.len() > MAX_FILE_SIZE {
+        if super::super::dataless(&metadata) {
+            dataless.record(cwd, entry.path());
+            continue;
+        }
+        if metadata.len() > max_file_size {
             skipped.record(cwd, entry.path());
             continue;
         }
-        if scanned_files == MAX_SCAN_FILES
-            || scanned_bytes.saturating_add(metadata.len()) > MAX_SCAN_BYTES
+        if scanned_files == max_scan_files
+            || scanned_bytes.saturating_add(metadata.len()) > max_scan_bytes
         {
             scan_limited = true;
             break;
@@ -412,7 +449,7 @@ pub(super) fn grep_blocking(cwd: &Path, root: &Path, args: &Value) -> Output {
                 if files == limit {
                     notes.push(format!(
                         "{limit} files limit reached; use limit={} for more or refine the pattern.",
-                        limit * 2
+                        limit.saturating_mul(2)
                     ));
                     break;
                 }
@@ -432,24 +469,27 @@ pub(super) fn grep_blocking(cwd: &Path, root: &Path, args: &Value) -> Output {
             let mut printed: Option<usize> = None;
             for &(first, last) in &ranges {
                 if matches == limit {
-                    notes.push(stop_note(Stop::Limit, limit));
+                    notes.push(stop_note(Stop::Limit, limit, max_bytes));
                     break 'files;
                 }
                 matches += 1;
                 let from = first
                     .saturating_sub(context)
-                    .max(printed.map_or(0, |p| p + 1));
-                let to = (last + context).min(lines.len().saturating_sub(1));
+                    .max(printed.map_or(0, |p| p.saturating_add(1)));
+                let to = last
+                    .saturating_add(context)
+                    .min(lines.len().saturating_sub(1));
                 let mut chunk = Block::new();
-                if context > 0 && printed.is_some_and(|p| from > p + 1) && from <= to {
+                if context > 0 && printed.is_some_and(|p| from > p.saturating_add(1)) && from <= to
+                {
                     chunk.separator();
                 }
                 for n in from..=to {
                     let line = PreviousLine::new(n, lines[n].to_string(), is_match[n]);
                     chunk.line(&shown_path, &line);
                 }
-                if out.len() + chunk.text.len() > MAX_BYTES {
-                    notes.push(stop_note(Stop::Bytes, limit));
+                if out.len().saturating_add(chunk.text.len()) > max_bytes {
+                    notes.push(stop_note(Stop::Bytes, limit, max_bytes));
                     break 'files;
                 }
                 out.push_str(&chunk.text);
@@ -474,6 +514,7 @@ pub(super) fn grep_blocking(cwd: &Path, root: &Path, args: &Value) -> Output {
                 &shown_path,
                 &mut out,
                 &mut matches,
+                max_bytes,
             )
         } else {
             stream_matches(&mut reader, &regex, mode == Mode::Files)
@@ -486,7 +527,7 @@ pub(super) fn grep_blocking(cwd: &Path, root: &Path, args: &Value) -> Output {
             }
         };
         if let Some(stop) = result.stop {
-            notes.push(stop_note(stop, limit));
+            notes.push(stop_note(stop, limit, max_bytes));
             break;
         }
         if mode != Mode::Content {
@@ -510,15 +551,18 @@ pub(super) fn grep_blocking(cwd: &Path, root: &Path, args: &Value) -> Output {
         }
     }
     if scan_limited {
-        notes.push(format!("Search incomplete: internal scan work limit reached ({MAX_SCAN_FILES} files or 1GiB); narrow the pattern or path."));
+        notes.push(format!("Search incomplete: internal scan work limit reached ({max_scan_files} files or {} MB); narrow the pattern or path.", max_scan_bytes / (1024 * 1024)));
     }
-    if let Some(note) = skipped.note() {
+    if let Some(note) = skipped.note(max_file_size) {
+        notes.push(note);
+    }
+    if let Some(note) = dataless.note() {
         notes.push(note);
     }
     if let Some(note) = errors.note() {
         notes.push(note);
     }
-    let incomplete = scan_limited || errors.count > 0 || skipped.count > 0;
+    let incomplete = scan_limited || errors.count > 0 || skipped.count > 0 || dataless.count > 0;
     if matches == 0 {
         let mut text = "No matches found.".to_string();
         if !notes.is_empty() {

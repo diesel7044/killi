@@ -12,6 +12,7 @@ pub struct Tasks {
 
 pub(super) struct Task {
     pub(super) command: String,
+    pub(super) label: Label,
     pub(super) process: Process,
     pub(super) started: Instant,
 
@@ -31,6 +32,10 @@ impl Task {
     }
 
     pub(super) fn release(&mut self) {
+        self.release_with(finished_keep());
+    }
+
+    pub(super) fn release_with(&mut self, keep: usize) {
         let Some(exit) = self.process.exit() else {
             return;
         };
@@ -38,9 +43,8 @@ impl Task {
             return;
         }
         let mut captured = self.process.output.lock().expect("output lock");
-        let read = self.read_to >= captured.dropped + captured.bytes.len();
-        captured.trim(if read { 0 } else { FINISHED_KEEP });
-
+        let read = self.read_to >= captured.dropped.saturating_add(captured.bytes.len());
+        captured.trim(if read { 0 } else { keep });
         if read || !exit.failed() {
             captured.head = Vec::new();
         }
@@ -48,11 +52,18 @@ impl Task {
 }
 
 impl Tasks {
-    pub(super) fn add(&mut self, command: &str, process: Process, read_to: usize) -> u32 {
+    pub(super) fn add(
+        &mut self,
+        command: &str,
+        process: Process,
+        read_to: usize,
+        label: Label,
+    ) -> u32 {
         self.next += 1;
         let reported = process.exit().is_some();
         let task = Task {
             command: command.to_string(),
+            label,
             process,
             started: Instant::now(),
             read_to,

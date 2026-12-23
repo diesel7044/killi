@@ -217,6 +217,20 @@ fn versions_compare_numerically() {
 }
 
 #[test]
+fn build_metadata_is_ignored_when_comparing_versions() {
+    assert_eq!(super::parse("0.14.1+fork.1"), super::parse("0.14.1"));
+    assert!(super::parse("0.14.1+fork.1") <= super::parse("0.14.1"));
+    assert!(super::parse("0.15.0") > super::parse("0.14.1+fork.1"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn our_own_build_is_never_checked_or_updated() {
+    assert!(super::own_build());
+    assert!(super::check().await.unwrap().is_none());
+    super::update().await.unwrap();
+}
+
+#[test]
 fn the_binary_name_matches_the_host() {
     #[cfg(target_os = "macos")]
     {

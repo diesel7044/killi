@@ -2,6 +2,9 @@ use super::super::*;
 
 impl App {
     pub(in crate::tui) fn live(&mut self) -> (Vec<String>, usize, usize) {
+        if let Some(settings) = &self.settings {
+            return settings.render(self.width, self.height);
+        }
         let width = self.width;
         let mut rows: Vec<String> = Vec::new();
 
@@ -144,7 +147,8 @@ impl App {
                 }
             }
             let queue = rows.len();
-            for queued in &self.queued {
+            let waiting = self.controls.steer.borrow().len().min(self.queued.len());
+            for queued in &self.queued[self.queued.len() - waiting..] {
                 rows.push(fit(&queued_row(queued), width));
             }
             shrink_queue.extend(queue..rows.len());
@@ -289,7 +293,7 @@ impl App {
                 .iter()
                 .map(|&i| {
                     let name = &picker.options[i].0;
-                    match (picker.multi, picker.ticked.contains(&i)) {
+                    match (picker.is_multi(), picker.ticked.contains(&i)) {
                         (true, true) => format!("[x] {name}"),
                         (true, false) => format!("[ ] {name}"),
                         _ => name.clone(),
@@ -323,21 +327,38 @@ impl App {
                 (false, 0) => format!("{RESET}{}{DIM} matches nothing", picker.query),
                 (false, _) => format!("filter {RESET}{}{DIM}", picker.query),
             };
-            let hints = if picker.multi {
+            let esc = if picker.back {
+                "Esc or Back returns".to_string()
+            } else {
+                "Esc closes".to_string()
+            };
+            let public = if picker.public_toggle {
+                " · P public only"
+            } else {
+                ""
+            };
+            let hints = if picker.is_multi() {
                 vec![
                     (2, filter),
                     (1, position),
                     (4, "↑↓ choose".into()),
-                    (5, "Space ticks · Enter saves".into()),
-                    (3, "Esc cancels".into()),
+                    (5, format!("Space ticks · Enter saves{public}")),
+                    (
+                        3,
+                        if picker.back {
+                            esc
+                        } else {
+                            "Esc cancels".into()
+                        },
+                    ),
                 ]
             } else {
                 vec![
                     (2, filter),
                     (1, position),
                     (4, "↑↓ choose".into()),
-                    (5, "Tab or Enter selects".into()),
-                    (3, "Esc closes".into()),
+                    (5, format!("Tab or Enter selects{public}")),
+                    (3, esc),
                 ]
             };
             rows.push(hint_row(&hints, width));

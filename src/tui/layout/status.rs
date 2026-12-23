@@ -8,9 +8,6 @@ impl App {
             if self.controls.plan.get() {
                 head.push(format!("{LAGOON}plan mode{RESET}{DIM}"));
             }
-            if self.controls.swarm.get() {
-                head.push(format!("{LAGOON}swarm{RESET}{DIM}"));
-            }
             if self.controls.mode.get() == Mode::Orchestrate {
                 head.push(format!("{LAGOON}orchestrate{RESET}{DIM}"));
             }
@@ -18,7 +15,10 @@ impl App {
                 head.push(format!("{LAGOON}concise{RESET}{DIM}"));
             }
             if let Some(goal) = self.controls.goal.borrow().as_ref() {
-                head.push(format!("{LAGOON}goal:{}{RESET}{DIM}", goal.status.as_str()));
+                head.push(format!(
+                    "{LAGOON}{}{RESET}{DIM}",
+                    goal.chip(crate::goal::now_ms())
+                ));
             }
             return format!("{DIM}{}{RESET}", fit(&head.join(&dot()), width));
         }
@@ -30,6 +30,16 @@ impl App {
             } else {
                 format!("{word} {value}")
             });
+        }
+        if self.thinking.is_some()
+            && self
+                .controls
+                .aside
+                .borrow()
+                .client()
+                .is_some_and(|client| client.can_end_thinking())
+        {
+            head.push(format!("{LAGOON}Ctrl+G{RESET}{DIM} answer now"));
         }
         if let Some(backup) = self
             .status
@@ -43,24 +53,19 @@ impl App {
             head.push(format!("{LAGOON}plan mode{RESET}{DIM}"));
         }
 
-        let yielding: Vec<String> = [
-            self.controls
-                .swarm
-                .get()
-                .then(|| format!("{LAGOON}swarm{RESET}{DIM}")),
-            (self.controls.mode.get() == Mode::Orchestrate)
-                .then(|| format!("{LAGOON}orchestrate{RESET}{DIM}")),
-            (self.controls.verbosity.get() == Verbosity::UltraConcise)
-                .then(|| format!("{LAGOON}concise{RESET}{DIM}")),
-            self.controls
-                .goal
-                .borrow()
-                .as_ref()
-                .map(|goal| format!("{LAGOON}goal:{}{RESET}{DIM}", goal.status.as_str())),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+        let yielding: Vec<String> =
+            [
+                (self.controls.mode.get() == Mode::Orchestrate)
+                    .then(|| format!("{LAGOON}orchestrate{RESET}{DIM}")),
+                (self.controls.verbosity.get() == Verbosity::UltraConcise)
+                    .then(|| format!("{LAGOON}concise{RESET}{DIM}")),
+                self.controls.goal.borrow().as_ref().map(|goal| {
+                    format!("{LAGOON}{}{RESET}{DIM}", goal.chip(crate::goal::now_ms()))
+                }),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
         let with = |from: usize| {
             let parts: Vec<_> = head.iter().chain(&yielding[from..]).cloned().collect();
             parts.join(&dot())

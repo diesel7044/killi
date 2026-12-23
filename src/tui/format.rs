@@ -51,6 +51,21 @@ pub(super) fn thinking_parts(thinking: &str) -> Option<(&'static str, &str)> {
     }
 }
 
+pub(super) fn effort_notes(config: &Config, alias: &str, current: &str) -> Vec<(String, String)> {
+    config
+        .levels(alias)
+        .into_iter()
+        .map(|level| {
+            let note = match (level.label.is_empty(), level.id == current) {
+                (_, false) => level.label,
+                (true, true) => "current".to_string(),
+                (false, true) => format!("{} \u{b7} current", level.label),
+            };
+            (level.id, note)
+        })
+        .collect()
+}
+
 pub(super) fn fit(line: &str, width: usize) -> String {
     ellipsize(line, width)
 }
@@ -71,13 +86,17 @@ pub(super) fn move_rows(out: &mut impl Write, from: usize, to: usize) -> std::io
     }
 }
 
-pub(super) fn error_hint(error: &anyhow::Error) -> Option<&'static str> {
-    if let Some(provider) = error.downcast_ref::<ProviderError>()
-        && let Some(hint) = provider_hint(provider.kind, provider.status)
-    {
-        return Some(hint);
+pub(super) fn error_hint(error: &anyhow::Error) -> Option<String> {
+    let hint = if let Some(provider) = error.downcast_ref::<ProviderError>() {
+        provider_hint(provider.kind, provider.status)
+    } else {
+        None
     }
-    error_hint_text(&format!("{error:#}"))
+    .or_else(|| error_hint_text(&format!("{error:#}")))?;
+    Some(hint.replace(
+        "~/.killi",
+        &crate::config::place::display(&crate::config::killi_home()),
+    ))
 }
 
 fn provider_hint(kind: ErrorKind, status: Option<u16>) -> Option<&'static str> {

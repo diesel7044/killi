@@ -20,7 +20,6 @@ use crate::broker;
 use crate::config::{home, killi_home};
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]

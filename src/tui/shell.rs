@@ -1,6 +1,7 @@
 use super::start::{ENHANCED, RESUMED, restore_terminal, take_terminal};
 use super::*;
-use crate::tools::{MAX_BYTES, MAX_LINES, OwnSession};
+use crate::tools::bash::process::bash;
+use crate::tools::{OwnSession, max_bytes, max_lines};
 
 pub(super) fn shell_arg(text: &str) -> Option<String> {
     let rest = text.trim().strip_prefix('!')?;
@@ -29,7 +30,7 @@ pub(super) fn run_shell_once(app: &mut App, cmd: &str) {
         return;
     }
     let started = Instant::now();
-    let out = std::process::Command::new("/bin/bash")
+    let out = std::process::Command::new(bash())
         .arg("-c")
         .arg(format!("exec 2>&1\n{cmd}"))
         .current_dir(&app.cwd)
@@ -82,13 +83,14 @@ fn truncate_shell_output(output: &str) -> String {
         return NO_OUTPUT.into();
     }
     let total = output.bytes().filter(|&b| b == b'\n').count() + 1;
-    if total <= MAX_LINES && output.len() <= MAX_BYTES {
+    let (max_lines, max_bytes) = (max_lines(), max_bytes());
+    if total <= max_lines && output.len() <= max_bytes {
         return output.to_string();
     }
     let (mut kept, mut bytes) = (0, 0);
     for line in output.rsplit('\n') {
         let next = line.len() + 1;
-        if kept == MAX_LINES || (bytes + next > MAX_BYTES && kept > 0) {
+        if kept == max_lines || (bytes + next > max_bytes && kept > 0) {
             break;
         }
         bytes += next;
@@ -96,13 +98,14 @@ fn truncate_shell_output(output: &str) -> String {
     }
     let shown = &output[output.len() - (bytes - 1)..];
     format!(
-        "[Showing lines {}-{total} of {total}; truncated at {MAX_LINES} lines / 50KB]\n{shown}",
-        total - kept + 1
+        "[Showing lines {}-{total} of {total}; truncated at {max_lines} lines / {}KB]\n{shown}",
+        total - kept + 1,
+        max_bytes / 1024
     )
 }
 
 pub(super) fn run_interactive_shell(app: &mut App) -> Result<()> {
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| bash().display().to_string());
     let (fullscreen, enhanced) = (app.fullscreen, ENHANCED.load(Ordering::Relaxed));
     restore_terminal();
     println!(

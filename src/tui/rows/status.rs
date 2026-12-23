@@ -52,7 +52,91 @@ pub(in crate::tui) fn working_rows(
 
 pub(in crate::tui) fn queued_row(queued: &str) -> String {
     format!(
-        "{FIN}❯{RESET} {DIM}{} (sent at the next step · Ctrl+S sends it now){RESET}",
+        "{DIM}waiting: {}  (Up: edit, Ctrl+X: cancel){RESET}",
         text::sanitize(queued).replace('\n', " ")
     )
+}
+
+pub(in crate::tui) fn status_rows(
+    alias: &str,
+    model: &crate::config::ResolvedModel,
+) -> Vec<String> {
+    let row = model.room;
+    let window = row.map(|r| r.window).or(model.context_window).unwrap_or(0);
+    let learned = crate::config::learned::lookup(alias);
+    let set = |key: &str| crate::config::has_setting(&format!("models.{alias}"), key);
+    let window_source = if set("max_context_size") {
+        "set by you"
+    } else if learned.is_some_and(|n| n < window) {
+        "learned from a refusal"
+    } else if model.context_window.is_some() {
+        "reported by the model"
+    } else {
+        "default"
+    };
+    let tokens = |n: u64| format!("{n} tokens");
+    let thinking = match model.thinking_tokens {
+        Some(n) => format!("{} · up to {} tokens", model.thinking.label(), n),
+        None => format!("{} · provider's own level", model.thinking.label()),
+    };
+    let reply = model
+        .reply_tokens
+        .unwrap_or_else(|| model.max_output.unwrap_or((window / 8).min(32_000)));
+    let reply_source = if set("reply_tokens") {
+        "set by you"
+    } else if model.max_output.is_some() {
+        "reported by the model"
+    } else {
+        "default"
+    };
+    let key_name = model
+        .keys
+        .as_ref()
+        .and_then(crate::config::KeyRing::current_label)
+        .unwrap_or_else(|| "no key".to_string());
+    let sessions = model
+        .keys
+        .as_ref()
+        .and_then(crate::config::KeyRing::current_fingerprint)
+        .and_then(|fp| {
+            crate::live::key_counts()
+                .get(&(model.provider.clone(), fp))
+                .copied()
+        })
+        .unwrap_or(0);
+    vec![
+        format!(
+            "  {} {BOLD}{}{RESET}",
+            label("model"),
+            text::sanitize_row(alias)
+        ),
+        format!(
+            "  {} {} {DIM}{}{RESET}",
+            label("window"),
+            tokens(window),
+            window_source
+        ),
+        format!(
+            "  {} {} {DIM}{}{RESET}",
+            label("compact"),
+            row.map_or_else(|| "not set".to_string(), |r| tokens(r.compact_at)),
+            set_source(set("compact_at"))
+        ),
+        format!("  {} {}", label("thinking"), thinking),
+        format!(
+            "  {} {} {DIM}{}{RESET}",
+            label("reply"),
+            tokens(reply),
+            reply_source
+        ),
+        format!(
+            "  {} {} {DIM}· {sessions} sessions{RESET}",
+            label("key"),
+            text::sanitize_row(&key_name)
+        ),
+    ]
+}
+
+fn set_source(set: bool) -> &'static str {
+    if set { "set by you" } else { "default" }
 }

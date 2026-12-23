@@ -19,13 +19,13 @@ use anyhow::{Context, Result, bail};
 
 use crate::config::killi_home;
 
-const MAX_FILES: usize = 50_000;
-
 const BIG_FILE: u64 = 50 * 1024 * 1024;
 
 const LOCK_TRIES: u32 = 30;
 
-const GIT_DEADLINE: Duration = Duration::from_secs(60);
+fn snapshot_max_files() -> usize {
+    crate::limits::count(crate::limits::get().snapshot_max_files)
+}
 
 pub struct Snapshots {
     git_dir: PathBuf,
@@ -38,6 +38,7 @@ pub struct Snapshots {
     trees: Vec<Option<(Taken, u64)>>,
 
     deadline: Duration,
+    big_file_bytes: u64,
 }
 
 #[derive(Clone)]
@@ -53,6 +54,7 @@ pub struct TakeWork {
     index_file: PathBuf,
     lock_name: String,
     deadline: Duration,
+    big_file_bytes: u64,
     cancel: Cancel,
 }
 
@@ -122,7 +124,7 @@ impl UndoWork {
             None,
         )?;
         for path in paths(&untracked) {
-            if !kept.contains(path) && !is_big(&work.work_tree, path) {
+            if !kept.contains(path) && !is_big(&work.work_tree, path, work.big_file_bytes) {
                 let _ = fs::remove_file(work.work_tree.join(OsStr::from_bytes(path)));
             }
         }
@@ -233,7 +235,7 @@ fn write_tree(work: &TakeWork) -> Result<Taken> {
     let changed = changed_files(work)?;
     let big: Vec<Vec<u8>> = changed
         .iter()
-        .filter(|path| is_big(&work.work_tree, path))
+        .filter(|path| is_big(&work.work_tree, path, work.big_file_bytes))
         .cloned()
         .collect();
     let mut add: Vec<OsString> = ["add", "-A", "--", "."].map(OsString::from).into();
@@ -271,9 +273,26 @@ fn changed_files(work: &TakeWork) -> Result<Vec<Vec<u8>>> {
     Ok(paths(&listed).map(<[u8]>::to_vec).collect())
 }
 
-fn is_big(work_tree: &Path, path: &[u8]) -> bool {
+fn disabled_reason(work_tree: &Path, work_root: Option<&Path>) -> Option<String> {
+    if work_root.is_some_and(|root| crate::work::same(work_tree, root)) {
+        Some("undo is off in the work folder's root: open a project first".to_string())
+    } else if work_tree == crate::config::home() || work_tree == Path::new("/") {
+        Some("undo is off in your home folder and at the root".to_string())
+    } else if too_many_files(work_tree) {
+        Some(format!(
+            "undo is off: this folder has more than {} files",
+            snapshot_max_files()
+        ))
+    } else if Command::new("git").arg("--version").output().is_err() {
+        Some("undo needs git".to_string())
+    } else {
+        None
+    }
+}
+
+fn is_big(work_tree: &Path, path: &[u8], big_file_bytes: u64) -> bool {
     fs::symlink_metadata(work_tree.join(OsStr::from_bytes(path)))
-        .is_ok_and(|meta| meta.is_file() && meta.len() > BIG_FILE)
+        .is_ok_and(|meta| meta.is_file() && meta.len() > big_file_bytes)
 }
 
 impl Snapshots {
@@ -281,17 +300,10 @@ impl Snapshots {
         let work_tree = crate::live::work_tree(cwd);
         let name = work_tree.to_string_lossy().replace('/', "-");
         let git_dir = killi_home().join("snapshots").join(format!("{name}.git"));
-        let disabled = if work_tree == crate::config::home() || work_tree == Path::new("/") {
-            Some("undo is off in your home folder and at the root".to_string())
-        } else if too_many_files(&work_tree) {
-            Some(format!(
-                "undo is off: this folder has more than {MAX_FILES} files"
-            ))
-        } else if Command::new("git").arg("--version").output().is_err() {
-            Some("undo needs git".to_string())
-        } else {
-            None
-        };
+        let work_root = crate::config::Config::load()
+            .ok()
+            .and_then(|config| crate::work::root(&config));
+        let disabled = disabled_reason(&work_tree, work_root.as_deref());
         gc::sweep_indexes(&git_dir);
         Self {
             git_dir,
@@ -299,7 +311,11 @@ impl Snapshots {
             disabled,
             skipped: None,
             trees: Vec::new(),
-            deadline: GIT_DEADLINE,
+            deadline: crate::limits::secs(crate::limits::get().snapshot_git_timeout),
+            big_file_bytes: crate::limits::pick(
+                crate::limits::get().snapshot_big_file_bytes,
+                BIG_FILE,
+            ),
         }
     }
 
@@ -307,6 +323,7 @@ impl Snapshots {
     pub(crate) fn in_dir(root: &Path, git_dir: &Path) -> Self {
         let mut snapshots = Self::new(root);
         snapshots.git_dir = git_dir.to_path_buf();
+        snapshots.big_file_bytes = BIG_FILE;
         snapshots
     }
 
@@ -330,6 +347,7 @@ impl Snapshots {
             index_file: self.index_file(),
             lock_name: self.lock_name(),
             deadline: self.deadline,
+            big_file_bytes: self.big_file_bytes,
             cancel: Cancel::default(),
         }
     }
@@ -452,9 +470,9 @@ fn too_many_files(root: &Path) -> bool {
         .hidden(false)
         .filter_entry(|e| e.file_name() != ".git")
         .build()
-        .take(MAX_FILES + 1)
+        .take(snapshot_max_files().saturating_add(1))
         .count()
-        > MAX_FILES
+        > snapshot_max_files()
 }
 
 #[cfg(test)]

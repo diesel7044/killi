@@ -4,18 +4,21 @@ const TODOS_UPDATED: &str = "Task list updated:";
 
 pub(super) fn logged_cwd(log: &Path) -> Option<PathBuf> {
     let bytes = std::fs::read(log).ok()?;
+    let mut found = None;
     for chunk in bytes.split(|b| *b == b'\n') {
         if chunk.is_empty() {
             continue;
         }
-        let entry: Value = serde_json::from_str(std::str::from_utf8(chunk).ok()?).ok()?;
-        if entry["type"] == "session"
-            && let Some(cwd) = entry["cwd"].as_str().filter(|cwd| !cwd.is_empty())
-        {
-            return Some(PathBuf::from(cwd));
+        let Ok(entry) = serde_json::from_str::<Value>(std::str::from_utf8(chunk).ok()?) else {
+            continue;
+        };
+        let kind = entry["type"].as_str();
+        let wanted = kind == Some("cwd") || (kind == Some("session") && found.is_none());
+        if wanted && let Some(cwd) = entry["cwd"].as_str().filter(|cwd| !cwd.is_empty()) {
+            found = Some(PathBuf::from(cwd));
         }
     }
-    None
+    found
 }
 
 impl Agent {

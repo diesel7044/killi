@@ -7,6 +7,12 @@ pub(crate) fn advisor_client(config: &Config) -> Option<Client> {
         .advisor_model
         .as_deref()
         .filter(|alias| config.model_allowed(alias))
+        .filter(|alias| {
+            !config
+                .models
+                .get(crate::config::split_key_suffix(alias).0)
+                .is_some_and(|model| model.public_only)
+        })
         .and_then(|alias| {
             config
                 .resolve_for(Some(alias), crate::config::Surface::Advisor)
@@ -24,10 +30,11 @@ pub(crate) fn subagent_timeout(config: &Config) -> std::time::Duration {
 }
 
 pub(crate) fn known<'a>(config: &Config, choice: &'a Choice) -> Option<&'a str> {
-    choice
-        .model
-        .as_deref()
-        .filter(|alias| config.models.contains_key(*alias))
+    choice.model.as_deref().filter(|alias| {
+        config
+            .models
+            .contains_key(crate::config::split_key_suffix(alias).0)
+    })
 }
 
 pub(crate) fn requested_model(

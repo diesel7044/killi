@@ -1,2 +1,6 @@
 [env]
 NO_PROXY = "127.0.0.1,localhost"
+
+# Build files stay in the project, in tmp/, which iCloud leaves out
+[build]
+target-dir = "tmp/target"

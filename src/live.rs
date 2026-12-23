@@ -18,7 +18,7 @@ pub use card::{card, card_text};
 pub use command::command;
 pub use note::{ask_note, tell_note, tree_note};
 pub use task::{
-    MAX_TASK_TIMEOUT, TASK_TIMEOUT, TaskState, TaskView, event_line, task_owner, view_line,
+    TaskState, TaskView, event_line, max_task_timeout, task_owner, task_timeout, view_line,
 };
 pub use wire::{Incoming, Reply, Request, follow, listen, send};
 
@@ -43,6 +43,8 @@ pub struct Entry {
     pub tree: PathBuf,
     pub branch: Option<String>,
     pub model: String,
+    pub provider: Option<String>,
+    pub key: Option<String>,
     pub log: PathBuf,
 
     pub started: u64,
@@ -225,6 +227,29 @@ pub fn list() -> Vec<Entry> {
     list_in(&dir())
 }
 
+pub fn key_counts() -> std::collections::HashMap<(String, String), usize> {
+    key_counts_in(&dir())
+}
+
+pub fn key_counts_in(dir: &Path) -> std::collections::HashMap<(String, String), usize> {
+    let mut counts = std::collections::HashMap::new();
+    for entry in list_in(dir) {
+        if let (Some(provider), Some(key)) = (entry.provider, entry.key) {
+            *counts.entry((provider, key)).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+pub fn note_model(entry: &mut Entry, model: &crate::config::ResolvedModel) {
+    entry.model = model.alias.clone();
+    entry.provider = Some(model.provider.clone());
+    entry.key = model
+        .keys
+        .as_ref()
+        .and_then(crate::config::KeyRing::current_fingerprint);
+}
+
 fn list_in(dir: &Path) -> Vec<Entry> {
     let Ok(read) = fs::read_dir(dir) else {
         return Vec::new();
@@ -237,7 +262,8 @@ fn list_in(dir: &Path) -> Vec<Entry> {
             .to_string_lossy()
             .into_owned();
         let staging = name.ends_with(".json.new");
-        if !staging && !name.ends_with(".json") {
+        let pid = name.split('.').next().unwrap_or_default();
+        if !(staging || name.ends_with(".json")) || pid.parse::<u32>().is_err() {
             continue;
         }
         let Ok(mut file) = File::open(&path) else {
@@ -316,10 +342,7 @@ pub fn sender(from: Option<u32>) -> String {
 }
 
 fn tilde(path: &Path) -> String {
-    match path.strip_prefix(crate::config::home()) {
-        Ok(rest) => format!("~/{}", rest.display()),
-        Err(_) => path.display().to_string(),
-    }
+    crate::config::place::display(path)
 }
 
 fn span(ms: u64) -> String {

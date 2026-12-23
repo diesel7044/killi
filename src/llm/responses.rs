@@ -48,7 +48,8 @@ pub(super) fn prepare(
     body.insert("prompt_cache_key".into(), cache_key.into());
 
     if let Some(max) = model
-        .max_output
+        .reply_tokens
+        .or(model.max_output)
         .filter(|_| model.plan != Some(Plan::ChatGpt))
     {
         body.insert(
@@ -59,12 +60,12 @@ pub(super) fn prepare(
         );
     }
     body.insert("tools".into(), tools.into());
-    match &model.thinking {
-        Thinking::Off => {}
-        Thinking::On => {
+    match model.thinking.wire_effort() {
+        None if model.thinking == Thinking::Off => {}
+        None => {
             body.insert("reasoning".into(), json!({"summary": "auto"}));
         }
-        Thinking::Effort(effort) => {
+        Some(effort) => {
             body.insert(
                 "reasoning".into(),
                 json!({"effort": effort, "summary": "auto"}),
@@ -77,7 +78,7 @@ pub(super) fn prepare(
     let mut headers = vec![("content-type".into(), "application/json".into())];
 
     if model.plan.is_none() {
-        headers.push(("authorization".into(), format!("Bearer {}", model.api_key)));
+        headers.push(("authorization".into(), format!("Bearer {}", model.key())));
     }
     Ok(Prepared {
         url: format!("{}/responses", model.base_url),

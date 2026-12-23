@@ -3,6 +3,8 @@ use super::*;
 mod app;
 mod helpers;
 mod pair;
+mod queue;
+mod routes;
 mod rows;
 
 pub(super) fn unstyled(line: &str) -> String {
@@ -90,11 +92,18 @@ pub(super) fn test_app() -> App {
         ask_view: None,
         ask_corrections: Vec::new(),
         picker: None,
+        settings: None,
+        settings_reload: false,
         theme_before_preview: None,
         search: None,
         image: None,
         image_gen: None,
         provider: None,
+        known_providers: Vec::new(),
+        provider_kinds: Vec::new(),
+        key_menu_rows: std::collections::BTreeMap::new(),
+        routes: None,
+        route_note: None,
         custom: None,
         searxng: None,
         skydive: None,
@@ -123,12 +132,14 @@ pub(super) fn test_app() -> App {
         turn_out_base: 0,
         streamed_bytes: 0,
         controls: Controls::default(),
+        saved_plan: false,
         spinner: 0,
         retry: None,
         snapshotting: false,
         snapshot_seq: 0,
         exit_armed: None,
         queued: Vec::new(),
+        taken_back: None,
         send_now: false,
         swarm_send_armed: false,
         aside_asked: None,
@@ -144,6 +155,7 @@ pub(super) fn test_app() -> App {
         complete_at: None,
         last_end: None,
         cwd: PathBuf::from("/test"),
+        opened_from: PathBuf::from("/test"),
         notify_after: Duration::from_secs(DEFAULT_NOTIFY_AFTER_SECONDS),
         sees_images: false,
         since_banner: None,

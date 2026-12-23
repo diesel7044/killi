@@ -142,8 +142,8 @@ impl ModelCapabilities {
         self.resolved_with(CapabilityPatch::default())
     }
 
-    pub fn resolved_with(&self, catalog: CapabilityPatch) -> Capabilities {
-        Capabilities::default().apply(catalog).apply(self.patch)
+    pub fn resolved_with(&self, lower: CapabilityPatch) -> Capabilities {
+        Capabilities::default().apply(lower).apply(self.patch)
     }
 }
 

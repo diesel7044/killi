@@ -178,20 +178,9 @@ fn reasoning_without_encrypted_content_is_not_replayed() {
     let model = ResolvedModel {
         alias: "m".into(),
         model: "gpt-5".into(),
-        display_name: None,
         protocol: crate::config::Protocol::Responses,
         base_url: "http://localhost".into(),
-        api_key: String::new(),
-        headers: Default::default(),
-        tool_names: Default::default(),
-        session_header: None,
-        ca_file: None,
-        max_output: None,
-        context_window: None,
-        capabilities: Default::default(),
-        thinking: Thinking::Off,
-        cache_control: false,
-        plan: None,
+        ..ResolvedModel::unconfigured()
     };
     let messages = vec![
         json!({"role": "user", "content": "hi"}),
@@ -229,20 +218,11 @@ fn prepare_caps_output_from_remaining_context() {
     let model = ResolvedModel {
         alias: "m".into(),
         model: "gpt-5".into(),
-        display_name: None,
         protocol: crate::config::Protocol::Responses,
         base_url: "http://localhost".into(),
-        api_key: String::new(),
-        headers: Default::default(),
-        tool_names: Default::default(),
-        session_header: None,
-        ca_file: None,
         max_output: Some(4_000),
         context_window: Some(2_000),
-        capabilities: Default::default(),
-        thinking: Thinking::Off,
-        cache_control: false,
-        plan: None,
+        ..ResolvedModel::unconfigured()
     };
     let messages = vec![json!({"role": "user", "content": "hello"})];
     let prepared = prepare(&model, &messages, &[], "cache").unwrap();
@@ -256,20 +236,13 @@ fn a_chatgpt_plan_request_has_no_output_cap_and_no_key() {
     let model = ResolvedModel {
         alias: "m".into(),
         model: "gpt-5".into(),
-        display_name: None,
         protocol: crate::config::Protocol::Responses,
         base_url: "https://api.openai.com/v1".into(),
-        api_key: String::new(),
-        headers: Default::default(),
-        tool_names: Default::default(),
-        session_header: None,
-        ca_file: None,
         max_output: Some(4_000),
         context_window: Some(272_000),
-        capabilities: Default::default(),
         thinking: Thinking::Effort("high".into()),
-        cache_control: false,
         plan: Some(crate::config::Plan::ChatGpt),
+        ..ResolvedModel::unconfigured()
     };
     let prepared = prepare(
         &model,
@@ -313,23 +286,13 @@ fn mapped_tool_names_go_out_and_come_back() {
     let model = ResolvedModel {
         alias: "m".into(),
         model: "muse".into(),
-        display_name: None,
         protocol: crate::config::Protocol::Responses,
         base_url: "https://api.meta.ai/v1".into(),
-        api_key: String::new(),
-        headers: Default::default(),
         tool_names: BTreeMap::from([
             ("bash".to_string(), "run_command".to_string()),
             ("web_search".to_string(), "search_web".to_string()),
         ]),
-        session_header: None,
-        ca_file: None,
-        max_output: None,
-        context_window: None,
-        capabilities: Default::default(),
-        thinking: Thinking::Off,
-        cache_control: false,
-        plan: None,
+        ..ResolvedModel::unconfigured()
     };
     let messages = vec![
         json!({"role": "user", "content": "list"}),
@@ -508,20 +471,11 @@ fn the_output_cap_never_goes_below_what_the_api_accepts() {
     let model = ResolvedModel {
         alias: "m".into(),
         model: "gpt-5".into(),
-        display_name: None,
         protocol: crate::config::Protocol::Responses,
         base_url: "http://localhost".into(),
-        api_key: String::new(),
-        headers: Default::default(),
-        tool_names: Default::default(),
-        session_header: None,
-        ca_file: None,
         max_output: Some(4_000),
         context_window: Some(100),
-        capabilities: Default::default(),
-        thinking: Thinking::Off,
-        cache_control: false,
-        plan: None,
+        ..ResolvedModel::unconfigured()
     };
     let messages = vec![json!({"role": "user", "content": "x".repeat(4_000)})];
     let prepared = prepare(&model, &messages, &[], "cache").unwrap();
@@ -579,20 +533,11 @@ fn the_prepared_body_is_the_same_every_time() {
     let model = ResolvedModel {
         alias: "m".into(),
         model: "gpt-test".into(),
-        display_name: None,
         protocol: crate::config::Protocol::Responses,
         base_url: "http://localhost".into(),
         api_key: "k".into(),
-        headers: Default::default(),
         tool_names: BTreeMap::from([("bash".to_string(), "run_command".to_string())]),
-        session_header: None,
-        ca_file: None,
-        max_output: None,
-        context_window: None,
-        capabilities: Default::default(),
-        thinking: Thinking::Off,
-        cache_control: false,
-        plan: None,
+        ..ResolvedModel::unconfigured()
     };
     let messages = vec![
         json!({"role": "system", "content": "rules"}),

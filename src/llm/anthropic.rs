@@ -52,7 +52,7 @@ pub(super) fn prepare(
         }
     }
     let mut headers = vec![
-        ("x-api-key".to_string(), model.api_key.clone()),
+        ("x-api-key".to_string(), model.key()),
         ("anthropic-version".to_string(), VERSION.to_string()),
         ("content-type".to_string(), "application/json".to_string()),
     ];
@@ -170,21 +170,19 @@ fn max_tokens(
     messages: &[Value],
     tools: &[Value],
 ) -> u64 {
+    let configured = model.reply_tokens.or(model.max_output);
     let max = match claude {
-        Some(version) => model
-            .max_output
-            .map_or(version.max_tokens(), |n| n.min(version.max_tokens())),
-        None => model.max_output.unwrap_or(FALLBACK_MAX_TOKENS),
+        Some(version) => configured.map_or(version.max_tokens(), |n| n.min(version.max_tokens())),
+        None => configured.unwrap_or(FALLBACK_MAX_TOKENS),
     };
     cap_output(model, messages, tools, max)
 }
 
 fn thinking_params(thinking: &Thinking, budget: bool, max_tokens: u64) -> Vec<(String, Value)> {
-    let effort = match thinking {
-        Thinking::Off => return vec![("thinking".into(), json!({"type": "disabled"}))],
-        Thinking::On => None,
-        Thinking::Effort(effort) => Some(effort.as_str()),
-    };
+    if *thinking == Thinking::Off {
+        return vec![("thinking".into(), json!({"type": "disabled"}))];
+    }
+    let effort = thinking.wire_effort();
     if budget {
         if max_tokens <= 1_024 {
             return vec![("thinking".into(), json!({"type": "disabled"}))];

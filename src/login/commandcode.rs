@@ -67,6 +67,36 @@ pub(crate) async fn add(api_key: &str) -> Result<Outcome> {
     })
 }
 
+pub(crate) async fn add_named(wanted: Option<&str>, api_key: &str) -> Result<Outcome> {
+    let Some(wanted) = wanted else {
+        return add(api_key).await;
+    };
+    let http = super::http_client()?;
+    whoami(&http, api_key).await?;
+    let entries = catalog(&http)
+        .await
+        .context("could not list Command Code's models")?;
+    let models = cmd_models(&entries);
+    if models.is_empty() {
+        bail!("Command Code listed no models");
+    }
+    let mut provider = toml::Table::new();
+    provider.insert("type".into(), "commandcode".into());
+    provider.insert("base_url".into(), BASE_URL.into());
+    provider.insert("api_key".into(), api_key.into());
+    let added = crate::config::add_models(&Additions {
+        name: crate::config::custom_name(wanted),
+        ours: |_| false,
+        provider,
+        models,
+        comment: "Command Code, signed in with `killi login command-code`.",
+    })?;
+    Ok(Outcome {
+        added,
+        notes: Vec::new(),
+    })
+}
+
 pub(crate) async fn offer(model: Option<&str>) -> Result<()> {
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() || signed_in() {
         return Ok(());

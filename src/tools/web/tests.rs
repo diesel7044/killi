@@ -47,7 +47,7 @@ fn long_text_is_spilled_for_paging_with_read() {
     let tmp = crate::test_temp::TempDir::new("killi-fetch-shown");
     let ctx = super::Context::new(tmp.path().to_path_buf(), tmp.join("spill"));
     let text = "x\n".repeat(30_000);
-    let out = super::shown(&ctx, &text);
+    let out = super::shown_with(&ctx, &text, crate::tools::MAX_BYTES);
     assert!(!out.is_error);
     assert!(
         out.text.contains("The full text is saved at ")
@@ -55,7 +55,7 @@ fn long_text_is_spilled_for_paging_with_read() {
         "{}",
         &out.text[out.text.len() - 200..]
     );
-    let mut spilled = std::fs::read_dir(&ctx.spill_dir).unwrap();
+    let mut spilled = std::fs::read_dir(ctx.spill_dir()).unwrap();
     let path = spilled.next().expect("one spill file").unwrap().path();
     assert!(spilled.next().is_none());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
@@ -69,7 +69,7 @@ async fn a_body_that_is_not_text_is_not_downloaded() {
     let args = serde_json::json!({"url": url});
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        super::fetch_url(&ctx(), &args),
+        super::fetch_url_with(&ctx(), &args, super::MAX_DOWNLOAD, super::Manners::plain()),
     )
     .await
     .expect("waited for the body");
@@ -88,7 +88,7 @@ async fn a_text_body_is_read_only_up_to_the_cap() {
     let args = serde_json::json!({"url": url});
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        super::fetch_url(&ctx(), &args),
+        super::fetch_url_with(&ctx(), &args, super::MAX_DOWNLOAD, super::Manners::plain()),
     )
     .await
     .expect("waited for a body with no end");
@@ -171,7 +171,8 @@ async fn a_404_reports_its_title_not_its_head() {
     )
     .await;
     let args = serde_json::json!({"url": url});
-    let out = super::fetch_url(&ctx(), &args).await;
+    let out =
+        super::fetch_url_with(&ctx(), &args, super::MAX_DOWNLOAD, super::Manners::plain()).await;
     assert!(
         out.is_error
             && out.text.contains("ページが見つかりません")
@@ -187,7 +188,7 @@ async fn an_unresolvable_host_says_not_to_guess_spellings() {
     let args = serde_json::json!({"url": "https://killi-test.invalid/"});
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(20),
-        super::fetch_url(&ctx(), &args),
+        super::fetch_url_with(&ctx(), &args, super::MAX_DOWNLOAD, super::Manners::plain()),
     )
     .await
     .expect("dns should fail fast");
@@ -207,7 +208,8 @@ async fn a_pdf_is_read_as_text_or_says_why_not() {
     )
     .await;
     let args = serde_json::json!({"url": url});
-    let out = super::fetch_url(&ctx(), &args).await;
+    let out =
+        super::fetch_url_with(&ctx(), &args, super::MAX_DOWNLOAD, super::Manners::plain()).await;
     if std::process::Command::new("pdftotext")
         .arg("-v")
         .output()
@@ -322,7 +324,7 @@ async fn searxng_without_an_instance_is_an_error() {
 }
 
 #[test]
-fn the_chain_is_the_provider_then_what_else_is_usable() {
+fn a_chosen_provider_is_not_followed_by_the_open_sources() {
     let keyed = super::SearchSettings {
         provider: "tavily".into(),
         api_key: Some("k".into()),
@@ -330,7 +332,7 @@ fn the_chain_is_the_provider_then_what_else_is_usable() {
     };
     assert_eq!(
         super::sources(&keyed).unwrap(),
-        vec![super::Source::Tavily("k".into()), super::Source::BravePage]
+        vec![super::Source::Tavily("k".into())]
     );
     let local = super::SearchSettings {
         provider: "brave".into(),
@@ -344,13 +346,16 @@ fn the_chain_is_the_provider_then_what_else_is_usable() {
             super::Source::Searxng {
                 base: "http://localhost:8888".into(),
                 key: None
-            },
-            super::Source::BravePage
+            }
         ]
     );
     assert_eq!(
         super::sources(&super::SearchSettings::default()).unwrap(),
-        vec![super::Source::BravePage]
+        vec![
+            super::Source::Keenable(None),
+            super::Source::DuckDuckGo,
+            super::Source::Wikipedia
+        ]
     );
 }
 
@@ -381,7 +386,9 @@ async fn a_failed_search_without_a_key_says_to_set_one() {
     }];
     let err = super::search_chain(&chain, "a", 5).await.unwrap_err();
     assert!(
-        err.ends_with(" Set an API key under [search] in the config to search reliably."),
+        err.ends_with(
+            " Check the connection, try again later, or set a provider with its own key under [search]."
+        ),
         "{err}"
     );
 }
@@ -404,16 +411,58 @@ async fn a_failed_search_with_a_key_does_not_ask_for_one() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_rate_limited_source_is_retried_once() {
+async fn a_rate_limited_source_rests_and_the_next_one_answers() {
     let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let url = serve_flaky(hits.clone()).await;
+    let body = r#"{"results":[{"title":"B","url":"https://b.test","content":"about b"}]}"#;
+    let good = serve_body(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n",
+        body,
+    )
+    .await;
+    let chain = vec![
+        super::Source::Searxng {
+            base: url,
+            key: None,
+        },
+        super::Source::Searxng {
+            base: good,
+            key: None,
+        },
+    ];
+    let found = super::search_chain(&chain, "rate-limited-a", 5)
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].title, "B");
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the refused stub is asked once"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_source_that_answers_404_is_left_out_for_the_session() {
+    let (url, hits) = serve_counting(
+        "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\n\r\n",
+        r#"{"error":"no such endpoint"}"#,
+    )
+    .await;
     let chain = vec![super::Source::Searxng {
         base: url,
         key: None,
     }];
-    let found = super::search_chain(&chain, "a", 5).await.unwrap();
-    assert_eq!(found.len(), 1);
-    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let err = super::search_chain(&chain, "gone-a", 5).await.unwrap_err();
+    assert!(err.contains("404"), "{err}");
+    let asked = hits.load(std::sync::atomic::Ordering::SeqCst);
+    let err = super::search_chain(&chain, "gone-b", 5).await.unwrap_err();
+    assert!(err.contains("left out"), "{err}");
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        asked,
+        "the 404 source is not asked again"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -645,14 +694,14 @@ async fn keenable_with_a_key_asks_the_keyed_endpoint() {
 }
 
 #[test]
-fn keenable_needs_no_key_and_keeps_the_fallbacks() {
+fn keenable_needs_no_key() {
     let keyless = super::SearchSettings {
         provider: "keenable".into(),
         ..super::SearchSettings::default()
     };
     assert_eq!(
         super::sources(&keyless).unwrap(),
-        vec![super::Source::Keenable(None), super::Source::BravePage]
+        vec![super::Source::Keenable(None)]
     );
     let keyed = super::SearchSettings {
         provider: "keenable".into(),
@@ -666,8 +715,280 @@ fn keenable_needs_no_key_and_keeps_the_fallbacks() {
             super::Source::Searxng {
                 base: "http://localhost:8888".into(),
                 key: None
-            },
-            super::Source::BravePage
+            }
         ]
+    );
+}
+
+async fn serve_robots(
+    robots: &'static str,
+    page: &'static str,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = hits.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut buf = vec![0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            let reply = if request.starts_with("GET /robots.txt") {
+                format!("HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n\r\n{robots}")
+            } else {
+                page.to_string()
+            };
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+    (url, hits)
+}
+
+async fn serve_counting(
+    head: &'static str,
+    body: &'static str,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = hits.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = socket.read(&mut [0u8; 4096]).await;
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(body.as_bytes()).await;
+        }
+    });
+    (url, hits)
+}
+
+fn plain_manners() -> super::Manners {
+    super::Manners::plain()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_page_disallowed_by_robots_is_not_fetched() {
+    let (url, hits) = serve_robots(
+        "User-agent: *\nDisallow: /\n",
+        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n\r\nhidden",
+    )
+    .await;
+    let args = serde_json::json!({"url": url});
+    let manners = super::Manners {
+        robots: true,
+        throttle: false,
+        cache: false,
+    };
+    let out = super::fetch_url_with(&ctx(), &args, super::MAX_DOWNLOAD, manners).await;
+    assert!(
+        out.is_error && out.text.contains("robots.txt"),
+        "{}",
+        out.text
+    );
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "only robots.txt was asked"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_page_allowed_by_robots_is_read() {
+    let (url, hits) = serve_robots(
+        "User-agent: *\nDisallow: /\n\nUser-agent: killi\nAllow: /\n",
+        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n\r\nthe page text",
+    )
+    .await;
+    let args = serde_json::json!({"url": url});
+    let manners = super::Manners {
+        robots: true,
+        throttle: false,
+        cache: false,
+    };
+    let out = super::fetch_url_with(&ctx(), &args, super::MAX_DOWNLOAD, manners).await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains("the page text"), "{}", out.text);
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_human_check_is_named_and_not_worked_around() {
+    let url = serve_body(
+        "HTTP/1.1 403 Forbidden\r\ncontent-type: text/html\r\n\r\n",
+        "<html><head><title>Just a moment...</title></head><body>Checking your browser before accessing</body></html>",
+    )
+    .await;
+    let args = serde_json::json!({"url": url});
+    let out = super::fetch_url_with(&ctx(), &args, super::MAX_DOWNLOAD, plain_manners()).await;
+    assert!(
+        out.is_error && out.text.contains("wants a human"),
+        "{}",
+        out.text
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_same_page_is_not_fetched_twice() {
+    let (url, hits) = serve_counting(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n\r\n",
+        "cached body",
+    )
+    .await;
+    let args = serde_json::json!({"url": url});
+    let manners = super::Manners {
+        robots: false,
+        throttle: false,
+        cache: true,
+    };
+    let first = super::fetch_url_with(&ctx(), &args, super::MAX_DOWNLOAD, manners).await;
+    let second = super::fetch_url_with(&ctx(), &args, super::MAX_DOWNLOAD, manners).await;
+    assert!(first.text.contains("cached body"), "{}", first.text);
+    assert_eq!(first.text, second.text);
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn markdown_is_shown_as_it_is() {
+    let body = "# Heading\n\nSome *markdown* text.\n";
+    let url = serve_body(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/markdown\r\n\r\n",
+        body,
+    )
+    .await;
+    let args = serde_json::json!({"url": url});
+    let out = super::fetch_url_with(&ctx(), &args, super::MAX_DOWNLOAD, plain_manners()).await;
+    assert_eq!(out.text, body);
+}
+
+#[test]
+fn machine_doors_rewrite_well_known_urls() {
+    let door = super::door("https://github.com/tokio-rs/tokio/issues/7000").unwrap();
+    assert_eq!(
+        door.url,
+        "https://api.github.com/repos/tokio-rs/tokio/issues/7000"
+    );
+    let issue = (door.format)(
+        r#"{"title":"A bug","state":"open","user":{"login":"u"},"body":"Steps to reproduce"}"#,
+    )
+    .unwrap();
+    assert!(
+        issue.contains("# A bug") && issue.contains("Steps to reproduce"),
+        "{issue}"
+    );
+    assert_eq!(
+        super::door("https://crates.io/crates/serde").unwrap().url,
+        "https://crates.io/api/v1/crates/serde"
+    );
+    assert_eq!(
+        super::door("https://news.ycombinator.com/item?id=1")
+            .unwrap()
+            .url,
+        "https://hn.algolia.com/api/v1/items/1"
+    );
+    assert_eq!(
+        super::door("https://www.rfc-editor.org/rfc/rfc9110.txt")
+            .unwrap()
+            .url,
+        "https://www.rfc-editor.org/rfc/rfc9110.txt"
+    );
+    assert!(super::door("https://example.test/page").is_none());
+}
+
+#[test]
+fn data_a_script_page_carries_is_read_without_a_browser() {
+    let html = r#"<html><head><title>T</title>
+        <meta property="og:title" content="BotArk - Workspace">
+        <meta property="og:description" content="All your agents in one place.">
+        <script type="application/ld+json">{"@type":"NewsArticle","headline":"H","articleBody":"The article body that the page carries for programs is long enough to be kept."}</script>
+        </head><body><div id="root"></div></body></html>"#;
+    let text = super::embedded(html, "https://botark.space/").unwrap();
+    assert!(
+        text.contains("BotArk - Workspace") && text.contains("All your agents in one place."),
+        "{text}"
+    );
+    assert!(
+        text.contains("The article body that the page carries"),
+        "{text}"
+    );
+}
+
+#[test]
+fn scripts_styles_and_base64_images_are_thrown_away_while_reading() {
+    let html = concat!(
+        "<html><body><p>Before</p>",
+        "<script>var x = 1;</script>",
+        "<style>body { color: red }</style>",
+        "<img src=\"data:image/png;base64,AAAA\">",
+        "<script id=\"__NEXT_DATA__\" type=\"application/json\">{\"props\":{\"text\":\"kept\"}}</script>",
+        "<p>After</p></body></html>"
+    );
+    let text = super::strip(html, 1024 * 1024);
+    assert!(text.contains("Before") && text.contains("After"), "{text}");
+    assert_eq!(super::strip("<p>a < b</p>", 1024), "<p>a < b</p>");
+    assert!(
+        !text.contains("var x") && !text.contains("color: red") && !text.contains("base64"),
+        "{text}"
+    );
+    assert!(
+        text.contains("__NEXT_DATA__") && text.contains("kept"),
+        "{text}"
+    );
+}
+
+#[test]
+fn robots_rules_follow_our_agent_then_star() {
+    let robots = super::page_robots::parse(
+        "User-agent: *\nDisallow: /private\n\nUser-agent: killi\nDisallow: /private\nAllow: /private/ok\n",
+    );
+    assert!(!robots.allowed("/private/x", "killi"));
+    assert!(robots.allowed("/private/ok/1", "killi"));
+    assert!(robots.allowed("/public", "killi"));
+    assert!(!robots.allowed("/private/x", "other"));
+}
+
+#[test]
+fn a_host_is_asked_at_most_once_a_second() {
+    let now = std::time::Instant::now();
+    assert_eq!(
+        super::page_robots::due(None, now),
+        std::time::Duration::ZERO
+    );
+    assert_eq!(
+        super::page_robots::due(Some(now), now + std::time::Duration::from_millis(400)),
+        std::time::Duration::from_millis(600)
+    );
+    assert_eq!(
+        super::page_robots::due(Some(now), now + std::time::Duration::from_secs(3)),
+        std::time::Duration::ZERO
+    );
+}
+
+#[test]
+fn the_page_cache_keeps_sixteen_small_pages_for_ten_minutes() {
+    let now = std::time::Instant::now();
+    let ttl = std::time::Duration::from_secs(600);
+    let mut cache = super::page_cache::Cache::default();
+    for i in 0..17 {
+        cache.put(&format!("u{i}"), "text", now, 16, 8 * 1024 * 1024, ttl);
+    }
+    assert!(
+        cache.get("u0", now, ttl).is_none(),
+        "the oldest page is dropped"
+    );
+    assert!(cache.get("u16", now, ttl).is_some());
+    cache.put("old", "text", now, 16, 1024, ttl);
+    assert!(
+        cache
+            .get("old", now + std::time::Duration::from_secs(601), ttl)
+            .is_none(),
+        "after ten minutes it is fetched again"
     );
 }

@@ -7,9 +7,9 @@ mod menus;
 mod provider;
 mod search;
 
-pub(super) use core::{ModelPick, Picker, PickerChoice};
+pub(super) use core::{ModelPick, MultiFor, Picker, PickerChoice};
 pub(super) use image::ImageFlow;
-pub(super) use provider::{CustomFlow, ProviderFlow};
+pub(super) use provider::{CustomFlow, ProviderArg, ProviderFlow, parse_arg};
 pub(super) use search::SearchFlow;
 
 pub(super) fn session_prompts(first: &str, last: &str) -> String {
@@ -38,7 +38,11 @@ fn one_line(prompt: &str) -> String {
 pub(super) fn search_options(
     current: &crate::config::SearchConfig,
 ) -> Vec<(String, String, PickerChoice)> {
-    let in_use = current.provider.as_deref().unwrap_or("brave");
+    let in_use = current
+        .provider
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .unwrap_or("auto");
     let option = |name: &str, what: &str| {
         let mark = if name == in_use { " · in use" } else { "" };
         (
@@ -48,7 +52,11 @@ pub(super) fn search_options(
         )
     };
     vec![
-        option("brave", "an API key, or the public results page"),
+        option(
+            "auto",
+            "automatic, no account: Keenable, DuckDuckGo, then Wikipedia",
+        ),
+        option("brave", "an API key, or Brave's results page"),
         option("tavily", "an API key"),
         option("keenable", "an API key, or its public endpoint"),
         option("searxng", "your own instance: a URL with the json format"),
@@ -94,16 +102,7 @@ pub(super) fn swarm_choices() -> Vec<Item> {
         counts.push(default);
         counts.sort_unstable();
     }
-    let mut items = vec![
-        Item {
-            value: "on".into(),
-            description: "turn swarm mode on".into(),
-        },
-        Item {
-            value: "off".into(),
-            description: "turn swarm mode off".into(),
-        },
-    ];
+    let mut items = Vec::new();
     items.extend(counts.into_iter().map(|count| Item {
         value: format!("parallel {count}"),
         description: format!(

@@ -8,6 +8,7 @@ impl App {
         skills: crate::skills::Skills,
     ) -> Self {
         let (columns, rows) = terminal::size().unwrap_or((100, 40));
+        let saved_plan = controls.plan.get();
         let mut app = Self {
             out: stdout(),
             width: usize::from(columns).max(20),
@@ -35,11 +36,18 @@ impl App {
             ask_view: None,
             ask_corrections: Vec::new(),
             picker: None,
+            settings: None,
+            settings_reload: false,
             theme_before_preview: None,
             search: None,
             image: None,
             image_gen: None,
             provider: None,
+            known_providers: Vec::new(),
+            provider_kinds: Vec::new(),
+            key_menu_rows: std::collections::BTreeMap::new(),
+            routes: None,
+            route_note: None,
             custom: None,
             searxng: None,
             skydive: None,
@@ -64,7 +72,7 @@ impl App {
             detail_back: 0,
             ctrl_o_taught: false,
             status: Status {
-                model: agent.model_display().to_string(),
+                model: agent.model_display_with_key(),
                 model_alias: agent.model_alias().to_string(),
                 thinking: agent.thinking().label().to_string(),
                 window: agent.context_window(),
@@ -75,12 +83,14 @@ impl App {
             turn_out_base: 0,
             streamed_bytes: 0,
             controls,
+            saved_plan,
             spinner: 0,
             retry: None,
             snapshotting: false,
             snapshot_seq: 0,
             exit_armed: None,
             queued: Vec::new(),
+            taken_back: None,
             send_now: false,
             swarm_send_armed: false,
             aside_asked: None,
@@ -96,6 +106,7 @@ impl App {
             complete_at: None,
             last_end: None,
             cwd: cwd.to_path_buf(),
+            opened_from: cwd.to_path_buf(),
             notify_after: Duration::from_secs(DEFAULT_NOTIFY_AFTER_SECONDS),
             sees_images: agent.sees_images(),
             since_banner: None,
@@ -311,12 +322,11 @@ impl App {
 
     pub(super) fn show_model(&mut self, agent: &Agent, config: &Config) {
         self.sees_images = agent.sees_images();
-        self.status.model = agent.model_display().to_string();
+        self.status.model = agent.model_display_with_key();
         self.status.model_alias = agent.model_alias().to_string();
         self.status.backup = agent
-            .backup_display()
-            .or_else(|| agent.backup_alias())
-            .map(str::to_string);
+            .backup_display_with_key()
+            .or_else(|| agent.backup_alias().map(str::to_string));
         self.status.backup_alias = agent.backup_alias().map(str::to_string);
         self.status.thinking = agent.thinking().label().to_string();
         self.status.window = agent.context_window();
@@ -327,7 +337,7 @@ impl App {
 
     pub(super) fn save_choice(&mut self, agent: &Agent) {
         let choice = Choice {
-            model: Some(agent.model_alias().to_string()),
+            model: Some(agent.model_alias_with_key()),
             effort: None,
         };
         if let Err(e) = crate::session::save_choice(&choice) {
@@ -350,22 +360,14 @@ impl App {
                 description: mark(&model.provider, *alias == self.status.model_alias),
             })
             .collect();
-        self.effort_choices = config
-            .efforts(&self.status.model_alias)
-            .into_iter()
-            .map(|effort| {
-                let about = match effort.as_str() {
-                    "off" => "no thinking",
-                    "on" => "the provider's default effort",
-                    _ => "",
-                };
-                let description = mark(about, effort == self.status.thinking);
-                Item {
-                    value: effort,
+        self.effort_choices =
+            super::format::effort_notes(config, &self.status.model_alias, &self.status.thinking)
+                .into_iter()
+                .map(|(id, description)| Item {
+                    value: id,
                     description,
-                }
-            })
-            .collect();
+                })
+                .collect();
         self.theme_choices = text::THEMES
             .iter()
             .map(|(name, about)| Item {

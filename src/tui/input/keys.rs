@@ -34,6 +34,17 @@ impl App {
         if self.picker.is_some() {
             return self.on_key_picker(key);
         }
+        if self.settings.is_some() {
+            let mut settings = self.settings.take().expect("settings is open");
+            let stays = settings.on_key(key, self);
+            if stays {
+                self.settings = Some(settings);
+            }
+            if let Some(input) = self.next_input.take() {
+                return Idle::Input(input);
+            }
+            return Idle::Continue;
+        }
         if self.asking.is_some() {
             self.on_key_asking(key);
 
@@ -152,6 +163,8 @@ impl App {
                     self.search = None;
                     self.image = None;
                     self.provider = None;
+                    self.routes = None;
+                    self.picker = None;
                 } else {
                     report(TermState::Working, "");
                 }
@@ -252,6 +265,9 @@ impl App {
                 .unwrap_or_default()
         });
         if asking.internal {
+            if self.routes.is_some() {
+                return self.route_answer(&answer);
+            }
             if let Some(flow) = self.provider.take() {
                 return self.provider_answer(flow, &answer);
             }

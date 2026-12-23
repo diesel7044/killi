@@ -1,7 +1,63 @@
 use std::cell::Cell;
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::config::ResolvedModel;
+
 use super::error::LONGEST_WAIT;
+
+static ADAPTIVE: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
+static PARALLEL_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn set_parallel_cap(cap: Option<usize>) {
+    PARALLEL_CAP.store(cap.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn key_of(model: &ResolvedModel) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    model.provider.hash(&mut hasher);
+    model.key().hash(&mut hasher);
+    hasher.finish()
+}
+
+fn adaptive() -> &'static Mutex<HashMap<u64, usize>> {
+    ADAPTIVE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn parallel_limit(key: u64) -> usize {
+    let n = *adaptive()
+        .lock()
+        .expect("adaptive parallelism lock poisoned")
+        .get(&key)
+        .unwrap_or(&crate::config::DEFAULT_SWARM_PARALLEL);
+    let cap = PARALLEL_CAP.load(std::sync::atomic::Ordering::Relaxed);
+    if cap == 0 { n } else { n.min(cap) }
+}
+
+pub(crate) fn parallel_success(key: u64, waiting: usize) {
+    if waiting == 0 {
+        return;
+    }
+    let mut map = adaptive()
+        .lock()
+        .expect("adaptive parallelism lock poisoned");
+    let n = map
+        .entry(key)
+        .or_insert(crate::config::DEFAULT_SWARM_PARALLEL);
+    *n = n.saturating_add(1);
+}
+
+pub(crate) fn parallel_rate_limited(key: u64) {
+    let mut map = adaptive()
+        .lock()
+        .expect("adaptive parallelism lock poisoned");
+    let n = map
+        .entry(key)
+        .or_insert(crate::config::DEFAULT_SWARM_PARALLEL);
+    *n = (*n / 2).max(1);
+}
 
 const BASE: Duration = Duration::from_secs(1);
 
@@ -136,5 +192,32 @@ mod tests {
         assert_eq!(pacer.turn(), LONGEST_WAIT);
         pacer.next.set(Instant::now() - Duration::from_secs(1));
         assert_eq!(pacer.turn(), Duration::ZERO);
+    }
+
+    #[test]
+    fn adaptive_parallelism_starts_at_eight_grows_on_success_and_halves_on_429() {
+        set_parallel_cap(None);
+        let key = 123_456;
+        assert_eq!(parallel_limit(key), 8);
+        parallel_success(key, 0);
+        assert_eq!(parallel_limit(key), 8, "no growth without work waiting");
+        parallel_success(key, 5);
+        assert_eq!(parallel_limit(key), 9);
+        parallel_rate_limited(key);
+        assert_eq!(parallel_limit(key), 4);
+        parallel_rate_limited(key);
+        parallel_rate_limited(key);
+        assert_eq!(parallel_limit(key), 1);
+        set_parallel_cap(Some(3));
+        assert_eq!(parallel_limit(key), 1);
+        parallel_success(key, 2);
+        assert_eq!(parallel_limit(key), 2);
+        parallel_success(key, 2);
+        assert_eq!(
+            parallel_limit(key),
+            3,
+            "the configured cap is the upper bound"
+        );
+        set_parallel_cap(None);
     }
 }

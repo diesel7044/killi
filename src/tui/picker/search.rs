@@ -11,8 +11,13 @@ pub(in crate::tui) struct SearchFlow {
 
 impl App {
     pub(in crate::tui) fn open_search_picker(&mut self, config: &Config) {
-        let in_use = config.search.provider.as_deref().unwrap_or("brave");
-        let selected = ["brave", "tavily", "keenable", "searxng"]
+        let in_use = config
+            .search
+            .provider
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .unwrap_or("auto");
+        let selected = ["auto", "brave", "tavily", "keenable", "searxng"]
             .iter()
             .position(|name| *name == in_use)
             .unwrap_or(0);
@@ -43,6 +48,7 @@ impl App {
         }
         self.search = Some(flow);
         match provider {
+            "auto" => self.next_input = Some(Input::Search("auto".into(), None, None)),
             "searxng" => {
                 self.search_note();
                 if fresh {
@@ -90,7 +96,7 @@ impl App {
         }
     }
 
-    pub(in crate::tui::picker) fn search_question(&mut self, text: &str, options: Vec<String>) {
+    pub(in crate::tui) fn search_question(&mut self, text: &str, options: Vec<String>) {
         self.begin(Kind::Note);
         self.emit(Line::Words(
             format!("{BOLD}{FIN}?{RESET} {BOLD}{text}{RESET}"),

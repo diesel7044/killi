@@ -22,6 +22,31 @@ pub async fn add_env(env: &str, api_key: &str) -> Result<Added> {
     add_with(("api_key_env", env), api_key).await
 }
 
+pub async fn add_named(wanted: Option<&str>, api_key: &str) -> Result<Added> {
+    let Some(wanted) = wanted else {
+        return add(api_key).await;
+    };
+    let served = served(api_key).await;
+    let (ids, listed) = match &served {
+        Ok(ids) => (ids.clone(), true),
+        Err(_) => (vec!["glm-5.3".to_string()], false),
+    };
+    let mut preset = additions(("api_key", api_key), ids.clone());
+    preset.name = crate::config::custom_name(wanted);
+    preset.ours = |_| false;
+    let mut added = add_models(&preset)?;
+    if listed {
+        let config = Config::load()?;
+        let keep = crate::config::kept_models(&config, &added.provider, &ids);
+        added.dropped = crate::config::remove_models(&added.path, &added.provider, &keep)?;
+    } else if let Err(error) = served {
+        added.notes.push(format!(
+            "could not list Z.ai's models ({error:#}); kept the models already in the config and GLM-5.3"
+        ));
+    }
+    Ok(added)
+}
+
 async fn add_with(key_field: (&str, &str), api_key: &str) -> Result<Added> {
     let served = served(api_key).await;
     let (ids, listed) = match &served {

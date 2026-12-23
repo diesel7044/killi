@@ -3,19 +3,9 @@ use super::*;
 mod kept;
 
 use kept::without_bound_thinking;
-pub(super) use kept::{cut_at, estimate_tokens, kept_prompt, tail_start};
+pub(super) use kept::{estimate_tokens, kept_block, tail_start, trim_summary_request};
 
-const COMPACT_AT_PERCENT: u64 = 60;
-
-pub(super) const DEFAULT_COMPACT_AT: u64 = crate::config::DEFAULT_COMPACT_AT;
-
-const KEPT_PROMPTS_CHARS: usize = 80_000;
-
-const KEPT_PROMPT_CHARS: usize = 4_000;
-
-const KEPT_TAIL_TOKENS: u64 = 40_000;
-
-pub(super) const DEFAULT_OUTPUT_RESERVE: u64 = 4_096;
+use crate::config::room::{Room, RoomSettings};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum CompactMode {
@@ -23,46 +13,72 @@ pub(super) enum CompactMode {
     Reduced,
 }
 
-pub(super) const REDUCED_RESULT_CHARS: usize = 2_000;
-pub(super) const REDUCED_TEXT_CHARS: usize = 4_000;
-const REDUCED_REASONING_CHARS: usize = 1_000;
-const REDUCED_RECENT_MESSAGES: usize = 8;
+const MAX_FAILED_SUMMARIES: u32 = 3;
 
 impl Agent {
-    pub(super) fn compaction_due(&self) -> bool {
-        self.compaction_pressure()
-            .is_some_and(|(context, suffix, limit, reserve)| {
-                let size = context.saturating_add(suffix);
-
-                size > limit - reserve && size >= self.compact_floor + limit / 5
-            })
+    fn effective_room(&self) -> Room {
+        let mut room = self.client.model.room.unwrap_or_else(|| {
+            let window = self
+                .client
+                .model
+                .context_window
+                .unwrap_or(crate::config::DEFAULT_COMPACT_AT);
+            Room::new(
+                window,
+                self.client.model.thinking_tokens,
+                self.client
+                    .model
+                    .reply_tokens
+                    .or(self.client.model.max_output),
+                RoomSettings {
+                    agent_compact_at: self.settings.compact_at,
+                    ..RoomSettings::default()
+                },
+            )
+        });
+        if let Some(cap) = self.settings.compact_at.filter(|n| *n > 0) {
+            room.compact_at = room.compact_at.min(cap);
+        }
+        room.after_compact_tokens = room.after_compact_tokens.min(room.compact_at / 4 * 3);
+        if let Some(fit) = crate::config::learned::fit_for(&self.client.model) {
+            room.compact_at = memory_compact_at(room, fit);
+        }
+        room
     }
 
-    pub(super) fn compaction_pressure(&self) -> Option<(u64, u64, u64, u64)> {
-        let limit = match self.client.model.context_window {
-            Some(window) => self
-                .settings
-                .compact_at
-                .unwrap_or(window * COMPACT_AT_PERCENT / 100)
-                .min(window * 85 / 100),
-            None => self.settings.compact_at.unwrap_or(DEFAULT_COMPACT_AT),
-        };
-        if limit == 0 {
-            return None;
+    fn estimate_ratio(&self) -> f64 {
+        let billed = self.stats.context;
+        let accounted = self.accounted_messages.min(self.messages.len());
+        if billed == 0 || accounted == 0 {
+            return 1.0;
         }
+        let estimated = estimate_tokens(&self.messages[..accounted])
+            .saturating_add(estimate_tokens(&self.tools));
+        (billed as f64 / estimated.max(1) as f64).clamp(0.3, 1.0)
+    }
+
+    pub(super) fn context_now(&self) -> u64 {
         let suffix =
             estimate_tokens(&self.messages[self.accounted_messages.min(self.messages.len())..]);
-        let reserve = self
-            .client
-            .model
-            .max_output
-            .unwrap_or(DEFAULT_OUTPUT_RESERVE)
-            .min(limit / 4);
-        Some((self.stats.context, suffix, limit, reserve))
+        self.stats
+            .context
+            .saturating_add(real_tokens(suffix, self.estimate_ratio()))
     }
 
+    pub(super) fn compaction_due(&self) -> bool {
+        if self.auto_compaction_stopped || self.settings.compact_at == Some(0) {
+            return false;
+        }
+        let compact_at = self.effective_room().compact_at;
+        let now = self.context_now();
+        now >= compact_at && now >= self.compact_floor + compact_at / 5
+    }
+
+    #[cfg(test)]
     pub async fn compact(&mut self, focus: Option<&str>) -> Result<()> {
-        self.compact_with(focus, CompactMode::Full).await
+        self.failed_summaries = 0;
+        self.auto_compaction_stopped = false;
+        self.compact_inner(focus, CompactMode::Full, true).await
     }
 
     pub async fn compact_standalone(&mut self, focus: Option<&str>) -> Result<()> {
@@ -82,22 +98,128 @@ impl Agent {
         focus: Option<&str>,
         mode: CompactMode,
     ) -> Result<()> {
-        (self.sink)(Event::Notice("Compacting the conversation…".into()));
-
-        let pressure = self.compaction_pressure().unwrap_or_default();
-        self.summarize(focus, mode, pressure).await
+        self.compact_inner(focus, mode, false).await
     }
 
-    async fn summarize(
+    async fn compact_inner(
         &mut self,
         focus: Option<&str>,
         mode: CompactMode,
-        (context, suffix, limit, reserve): (u64, u64, u64, u64),
+        manual: bool,
     ) -> Result<()> {
-        let mut request = match mode {
-            CompactMode::Full => self.messages.to_vec(),
-            CompactMode::Reduced => reduced(&self.messages),
+        (self.sink)(Event::Notice("Compacting the conversation…".into()));
+        let started = Instant::now();
+        let before = self.context_now();
+        let ratio = match mode {
+            CompactMode::Full => self.estimate_ratio(),
+            CompactMode::Reduced => (self.estimate_ratio() * 1.15).min(1.0),
         };
+        let room = self.effective_room();
+        let plan = room.in_estimates(ratio);
+        self.spill_pending(plan)?;
+        let result = self.ask_summary(focus, room, plan).await;
+        match result {
+            Ok(text) => {
+                self.failed_summaries = 0;
+                self.auto_compaction_stopped = false;
+                let summary = format!(
+                    "{mark} to save space. Full earlier messages stay in this session's log; read any of them with the `recall` tool: {{\"message\": N}} (optional \"around\": how many neighbours). Continue from where it left off; don't redo finished work.</system-reminder>\n\n<summary>\n{}\n</summary>",
+                    text.trim(),
+                    mark = crate::session::COMPACTED_MARK,
+                );
+                self.rebuild(Some(summary), plan, ratio, before, started, manual, None)
+            }
+            Err(error) if manual => Err(error),
+            Err(error) => {
+                self.failed_summaries += 1;
+                let stopped = self.failed_summaries >= MAX_FAILED_SUMMARIES;
+                if stopped {
+                    self.auto_compaction_stopped = true;
+                }
+                let former = self
+                    .messages
+                    .get(1)
+                    .and_then(|m| m["content"].as_str())
+                    .filter(|text| text.starts_with(crate::session::COMPACTED_MARK))
+                    .map(str::to_string);
+                self.rebuild(
+                    former,
+                    plan,
+                    ratio,
+                    before,
+                    started,
+                    manual,
+                    Some((&error, stopped)),
+                )
+            }
+        }
+    }
+
+    fn spill_pending(&mut self, plan: Room) -> Result<()> {
+        let Some(at) = kept::pending_from(&self.messages) else {
+            return Ok(());
+        };
+        let fixed = estimate_tokens(&self.messages[..1])
+            .saturating_add(estimate_tokens(&self.tools))
+            .saturating_add(plan.summary_tokens)
+            .saturating_add(1_000);
+        let available = plan.window.saturating_sub(fixed);
+        let mut messages = (*self.messages).clone();
+        let mut sized: Vec<(usize, u64)> = (at..messages.len())
+            .filter_map(|index| {
+                let text = messages[index]["content"].as_str()?;
+                Some((index, kept::estimate_text_tokens(text)))
+            })
+            .collect();
+        let mut total: u64 = sized.iter().map(|(_, size)| *size).sum();
+        if total <= available {
+            return Ok(());
+        }
+        sized.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
+        let mut spilled = Vec::new();
+        for (index, size) in sized {
+            let room = available.saturating_sub(total.saturating_sub(size));
+            if size <= room {
+                continue;
+            }
+            let text = messages[index]["content"].as_str().unwrap_or_default();
+            let Some(path) = tools::spill(&self.ctx, "prompt", text) else {
+                continue;
+            };
+            let (head, tail) = kept::split_for_spill(text, room);
+            let chars = text.chars().count();
+            let left = chars.saturating_sub(head.chars().count() + tail.chars().count());
+            let short = format!(
+                "{head}\n\n[... {left} characters left out; the whole message is {chars} characters, saved in {}. Read it with the read tool, in pieces.]\n\n{tail}",
+                path.display()
+            );
+            total = total.saturating_sub(size.saturating_sub(kept::estimate_text_tokens(&short)));
+            messages[index]["content"] = short.into();
+            spilled.push(path);
+        }
+        if spilled.is_empty() {
+            return Ok(());
+        }
+        let paths: Vec<String> = spilled
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        self.session.record(&json!({
+            "type": "compaction",
+            "cause": {"spilled": paths},
+            "messages": messages,
+            "message_numbers": self.message_numbers.clone(),
+        }))?;
+        self.messages = Rc::new(messages);
+        self.share();
+        (self.sink)(Event::Notice(format!(
+            "The message was too big for the model's context, so killi saved it in {} and sent its beginning and end; read it in pieces with the read tool.",
+            paths.join(", ")
+        )));
+        Ok(())
+    }
+
+    async fn ask_summary(&mut self, focus: Option<&str>, room: Room, plan: Room) -> Result<String> {
         let mut instruction = COMPACT_INSTRUCTION.to_string();
         if let Some(focus) = focus.filter(|f| !f.trim().is_empty()) {
             instruction.push_str(&format!(
@@ -105,34 +227,16 @@ impl Agent {
             ));
         }
         let instruction = json!({"role": "user", "content": instruction});
-        request.push(instruction.clone());
-
-        let mut unsettled = super::request::Unsettled::new(&self.session, Some("compaction"));
-        let reply = match self
-            .complete_with_fallback(&request, false, &mut unsettled)
-            .await
-        {
-            Err(error) if mode == CompactMode::Full && is_overflow(&error) => {
-                request = reduced(&self.messages);
-                request.push(instruction);
-                self.complete_with_fallback(&request, false, &mut unsettled)
-                    .await
-            }
-            reply => reply,
-        };
-        self.settle(&mut unsettled)?;
-        let mut reply = reply?;
-        self.account_summary(&reply)?;
+        let request = trim_summary_request(
+            &self.messages,
+            &instruction,
+            plan.window.saturating_sub(estimate_tokens(&self.tools)),
+            plan.summary_tokens,
+        );
+        let mut reply = self.summary_reply(&request, room.summary_tokens).await?;
         if reply.text.trim().is_empty() {
             let again = summary_follow_up(&request, &reply);
-            let mut unsettled = super::request::Unsettled::new(&self.session, Some("compaction"));
-            let second = self
-                .complete_with_fallback(&again, false, &mut unsettled)
-                .await;
-            self.settle(&mut unsettled)?;
-            let second = second?;
-            self.account_summary(&second)?;
-            reply = second;
+            reply = self.summary_reply(&again, room.summary_tokens).await?;
         }
         if reply.text.trim().is_empty() {
             let instead = if reply.tool_calls.is_empty() {
@@ -151,71 +255,118 @@ impl Agent {
                     .collect();
                 format!("called {} instead of writing a summary", names.join(", "))
             };
-            self.session.record(
-                &json!({"type": "warn", "message": format!("Compaction: the model {instead}, though asked twice.")}),
-            )?;
-            bail!(
-                "the model {instead}, though asked twice, so the conversation was left as it was"
-            );
+            self.session.record(&json!({
+                "type": "warn", "message": format!("Compaction: the model {instead}, though asked twice.")}
+            ))?;
+            bail!("the model {instead}, though asked twice");
         }
+        Ok(reply.text.trim().to_string())
+    }
 
-        let tail_from = tail_start(&self.messages, self.tail_budget(limit));
-        let (old, tail) = self
-            .messages
-            .split_at(tail_from.unwrap_or(self.messages.len()));
-        let mut kept = Vec::new();
-        let mut size = 0;
-        for prompt in crate::session::user_prompts(old).into_iter().rev() {
-            size += prompt.chars().count().min(KEPT_PROMPT_CHARS);
-            if size > KEPT_PROMPTS_CHARS && !kept.is_empty() {
-                break;
-            }
-            kept.push(prompt);
-        }
-        kept.reverse();
-        let requests: String = kept
-            .iter()
-            .map(|prompt| {
-                let saved = cut_at(prompt).and_then(|_| tools::spill(&self.ctx, "request", prompt));
-                format!(
-                    "<request>\n{}\n</request>\n",
-                    kept_prompt(prompt, saved.as_deref())
-                )
-            })
-            .collect();
-        let goes_on = if tail.is_empty() {
-            "Continue from where it left off; don't redo finished work."
-        } else {
-            "The last steps before the compaction follow this message as they were: continue from where they leave off, and don't redo finished work."
+    async fn summary_reply(&mut self, request: &[Value], tokens: u64) -> Result<Reply> {
+        let mut unsettled = super::request::Unsettled::new(&self.session, Some("compaction"));
+        let reply = self
+            .complete_with_fallback(request, Some(tokens), &mut unsettled)
+            .await;
+        self.settle(&mut unsettled)?;
+        let reply = reply?;
+        self.account_summary(&reply)?;
+        Ok(reply)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rebuild(
+        &mut self,
+        summary: Option<String>,
+        plan: Room,
+        ratio: f64,
+        before: u64,
+        started: Instant,
+        manual: bool,
+        failure: Option<(&anyhow::Error, bool)>,
+    ) -> Result<()> {
+        let system_tokens = estimate_tokens(&self.messages[..1]);
+        let summary_tokens = summary.as_deref().map_or(0, kept::estimate_text_tokens);
+        let plan = Room {
+            after_compact_tokens: plan
+                .after_compact_tokens
+                .saturating_sub(estimate_tokens(&self.tools)),
+            ..plan
         };
-        let summary = format!(
-            "{mark} to save space. Below are the user's requests so far, word for word, and a summary of the work. {goes_on}</system-reminder>\n\n<user-requests>\n{requests}</user-requests>\n\n<summary>\n{}\n</summary>",
-            reply.text.trim(),
-            mark = crate::session::COMPACTED_MARK,
+        let tail_budget = plan.verbatim_tokens.min(
+            plan.after_compact_tokens
+                .saturating_sub(system_tokens)
+                .saturating_sub(summary_tokens)
+                .saturating_sub(plan.user_tokens),
         );
-        let kept_chars = summary.chars().count();
-        let kept_messages = tail.len();
-        let mut messages = vec![
-            self.messages[0].clone(),
-            json!({"role": "user", "content": summary}),
-        ];
+        let tail_match = tail_start(&self.messages, tail_budget);
+        let tail_from = tail_match.unwrap_or(self.messages.len());
+
+        let numbered: Vec<(u64, Value)> = self
+            .message_numbers
+            .iter()
+            .copied()
+            .zip(self.messages.iter().cloned())
+            .collect();
+        let (old_end, skipped): (usize, &[(u64, Value)]) = match tail_match {
+            Some(at) => (at, &[]),
+            None => {
+                let at = self
+                    .messages
+                    .iter()
+                    .rposition(|m| m["role"] == "assistant")
+                    .unwrap_or(1);
+                (at, &numbered[at.min(numbered.len())..])
+            }
+        };
+        let old = &numbered[..old_end.min(numbered.len())];
+        let tail = &numbered[tail_from.min(numbered.len())..];
+        let tail_tokens = estimate_tokens(&tail.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>());
+        let state = self.held_state_lines();
+        let tool_ends = crate::session::tool_ends(&self.session.log_path);
+        let block = kept_block(
+            old,
+            skipped,
+            plan,
+            system_tokens,
+            summary_tokens,
+            tail_tokens,
+            &tool_ends,
+            &state,
+        );
+
+        let mut messages = vec![self.messages[0].clone()];
+        let mut numbers = vec![self.message_numbers[0]];
+        if let Some(text) = summary {
+            messages.push(json!({"role": "user", "content": text}));
+            numbers.push(self.next_message_number);
+            self.next_message_number += 1;
+        }
+        if let Some(text) = block {
+            messages.push(json!({"role": "user", "content": text}));
+            numbers.push(self.next_message_number);
+            self.next_message_number += 1;
+        }
         let strip_thinking = crate::llm::drops_signed_thinking(&self.client.model.model);
-        messages.extend(
-            tail.iter()
-                .map(|message| without_bound_thinking(message, strip_thinking)),
+        for (number, message) in tail {
+            messages.push(without_bound_thinking(message, strip_thinking));
+            numbers.push(*number);
+        }
+        let after = real_tokens(
+            estimate_tokens(&messages).saturating_add(estimate_tokens(&self.tools)),
+            ratio,
         );
         self.session.record(&json!({
             "type": "compaction",
-            "cause": {"context": context, "suffix": suffix, "limit": limit, "reserve": reserve, "kept_chars": kept_chars, "kept_messages": kept_messages},
+            "cause": {"before": before, "after": after, "ms": millis(started.elapsed()), "manual": manual,
+                      "failed": failure.map(|(e, _)| format!("{e:#}"))},
             "messages": messages,
-
+            "message_numbers": numbers,
             "todos": self.todos,
-
-
-            "floor": estimate_tokens(&messages),
+            "floor": after,
         }))?;
         self.messages = Rc::new(messages);
-
+        self.message_numbers = numbers;
         self.plan_announced = false;
         self.swarm_announced = false;
         self.swarm_cap.set(0);
@@ -225,26 +376,68 @@ impl Agent {
         self.goal_announced = None;
         self.model_announced = None;
         self.peers_announced.clear();
-
         self.repeats.clear();
         self.near_repeats.clear();
         self.instructions.forget_told();
         self.share();
-        self.after_compaction(limit);
-        if let Some(note) = self.held_state_note() {
-            self.push(json!({"role": "user", "content": note}))?;
-        }
-
+        self.after_compaction();
         if self.depth > 0 && self.controls.plan.get() {
             self.push(json!({"role": "user", "content": super::subagent::CHILD_PLAN_ON}))?;
             self.plan_announced = true;
         }
-
         if self.depth > 0 && !self.pair_exec {
             self.push(json!({"role": "user", "content": super::subagent::CHILD_REMINDER}))?;
         }
-        (self.sink)(Event::Notice("Compacted.".into()));
+        let took = format_duration(started.elapsed());
+        match failure {
+            None => (self.sink)(Event::Notice(format!(
+                "Compacted {before} -> {after} tokens in {took}."
+            ))),
+            Some((error, stopped)) => {
+                let held = crate::config::learned::parse_fit(&format!("{error:#}"))
+                    .filter(|fit| fit.memory_fit)
+                    .and_then(|fit| fit.fits);
+                let mut note = match held {
+                    Some(tokens) => format!(
+                        "The model's memory held only {tokens} tokens; compacting and going on."
+                    ),
+                    None => format!(
+                        "Compaction failed: {error:#}. Kept the earlier summary, killi's own blocks and the newest messages."
+                    ),
+                };
+                if stopped {
+                    note.push_str(" Automatic compaction stopped after 3 failed summaries; /compact still works.");
+                }
+                (self.sink)(Event::Notice(note));
+            }
+        }
         Ok(())
+    }
+
+    fn held_state_lines(&self) -> Vec<String> {
+        let mut parts: Vec<String> = tasks_note(&self.todos).into_iter().collect();
+        let mut running = self.ctx.tasks.borrow().running();
+        if self.depth == 0 {
+            running.extend(
+                self.controls
+                    .background
+                    .borrow()
+                    .tasks
+                    .iter()
+                    .filter(|(_, task)| !task.ended())
+                    .map(|(id, task)| format!("task {id} (subagent: {})", task.label)),
+            );
+        }
+        if !running.is_empty() {
+            parts.push(format!(
+                "Still running in the background: {}. Read one with task_output; stop with task_stop what nothing needs anymore.",
+                running.join(", ")
+            ));
+        }
+        parts
+            .into_iter()
+            .map(|part| neutralize_reminder_tags(&part).into_owned())
+            .collect()
     }
 
     fn account_summary(&mut self, reply: &Reply) -> Result<()> {
@@ -259,26 +452,55 @@ impl Agent {
         )
     }
 
-    fn tail_budget(&self, limit: u64) -> u64 {
-        let whole = estimate_tokens(self.messages.get(1..).unwrap_or_default());
-        let cap = match limit {
-            0 => KEPT_TAIL_TOKENS,
-            limit => KEPT_TAIL_TOKENS.min(limit / 10),
-        };
-        cap.min(whole / 4)
-    }
-
-    pub(super) fn after_compaction(&mut self, limit: u64) {
+    pub(super) fn after_compaction(&mut self) {
         self.pending_prompt = None;
         self.stats.context = 0;
         self.accounted_messages = self.messages.len();
         self.compact_floor = estimate_tokens(&self.messages);
-        if limit > 0 && self.compact_floor > limit {
-            let floor = self.compact_floor;
-            (self.sink)(Event::Notice(format!(
-                "Compacted, but the system prompt and kept requests alone exceed compact_at (about {floor} of {limit} tokens), so it can't shrink the conversation further."
-            )));
-        }
+    }
+}
+
+fn real_tokens(estimated: u64, ratio: f64) -> u64 {
+    (estimated as f64 * ratio).ceil() as u64
+}
+
+pub(super) fn memory_compact_at(room: Room, fit: u64) -> u64 {
+    let start = fit
+        .saturating_sub(room.summary_tokens)
+        .saturating_sub(4_096);
+    let floor = room.after_compact_tokens.saturating_add(fit / 4);
+    room.compact_at.min(start.max(floor))
+}
+
+pub(super) fn summary_client(client: &Client, tokens: u64) -> Client {
+    let mut client = client.clone();
+    client.model.set_thinking(lowest_thinking(&client.model));
+    let thinking = client.model.thinking_tokens.unwrap_or(0);
+    client.model.reply_tokens = Some(tokens.saturating_sub(thinking).max(1));
+    client
+}
+
+fn lowest_thinking(model: &crate::config::ResolvedModel) -> Thinking {
+    if model.levels.iter().any(|level| level.id == "off") {
+        return Thinking::Off;
+    }
+    model
+        .levels
+        .iter()
+        .filter(|level| level.thinking_tokens.is_some_and(|n| n > 0))
+        .min_by_key(|level| level.thinking_tokens)
+        .map(|level| Thinking::Effort(level.id.clone()))
+        .unwrap_or(Thinking::Off)
+}
+
+fn format_duration(took: Duration) -> String {
+    let secs = took.as_secs();
+    if secs >= 60 {
+        format!("{}m {}s", secs / 60, secs % 60)
+    } else if secs > 0 {
+        format!("{secs}s")
+    } else {
+        format!("{}ms", took.as_millis())
     }
 }
 
@@ -314,106 +536,17 @@ pub(super) fn summary_follow_up(request: &[Value], reply: &Reply) -> Vec<Value> 
     again
 }
 
-pub(super) fn reduced(messages: &[Value]) -> Vec<Value> {
-    let recent_from = messages.len().saturating_sub(REDUCED_RECENT_MESSAGES);
-    messages
-        .iter()
-        .enumerate()
-        .map(|(index, original)| {
-            let mut message = original.clone();
-            let role = message["role"].as_str().unwrap_or_default().to_string();
-            if role == "system" {
-                return message;
-            }
-            if role == "tool" {
-                if let Some(text) = message["content"]
-                    .as_str()
-                    .filter(|t| t.len() > REDUCED_RESULT_CHARS)
-                {
-                    message["content"] = format!(
-                        "{}\n[… cut to fit the context window]",
-                        truncate(text, REDUCED_RESULT_CHARS)
-                    )
-                    .into();
-                }
-                return message;
-            }
-            if let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) {
-                parts.retain(|part| part["type"] != "image_url");
-            }
-            if index >= recent_from {
-                return message;
-            }
-            let protected_user = role == "user"
-                && message["content"].as_str().is_some_and(|text| {
-                    text.starts_with(crate::session::COMPACTED_MARK)
-                        || text.contains("<system-reminder>")
-                });
-            if matches!(role.as_str(), "assistant" | "user") && !protected_user {
-                match message.get_mut("content") {
-                    Some(Value::String(text)) => reduce_text(text, REDUCED_TEXT_CHARS),
-                    Some(Value::Array(parts)) => {
-                        for part in parts {
-                            if let Some(text) = part.get("text").and_then(Value::as_str) {
-                                let text = text.to_string();
-                                part["text"] = cut_middle(&text, REDUCED_TEXT_CHARS).into();
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if role == "assistant" {
-                let reasoning_size = crate::llm::REASONING_KEYS
-                    .iter()
-                    .map(|key| message.get(*key).map_or(0, |value| value.to_string().len()))
-                    .sum::<usize>()
-                    + message
-                        .get("reasoning_items")
-                        .map_or(0, |value| value.to_string().len());
-                if reasoning_size > REDUCED_REASONING_CHARS {
-                    let object = message.as_object_mut().expect("a message is an object");
-                    for key in crate::llm::REASONING_KEYS {
-                        object.remove(key);
-                    }
-                    object.remove("reasoning_items");
-                }
-            }
-            message
-        })
-        .collect()
-}
-
-fn reduce_text(text: &mut String, limit: usize) {
-    if text.len() > limit {
-        *text = cut_middle(text, limit);
-    }
-}
-
-fn cut_middle(text: &str, limit: usize) -> String {
-    if text.len() <= limit {
-        return text.to_string();
-    }
-    const MARK: &str = "\n[… middle cut for reduced compaction …]\n";
-    let budget = limit.saturating_sub(MARK.len());
-    let head = truncate(text, budget * 3 / 4);
-    let tail_len = budget - head.len();
-    let mut start = text.len() - tail_len;
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    format!("{head}{MARK}{}", &text[start..])
-}
-
-pub(super) const COMPACT_INSTRUCTION: &str = "<system-reminder>The conversation is about to be compacted to save space. Write a summary that lets you continue the work without the earlier messages. Don't call tools. Use these sections:
+pub(super) const COMPACT_INSTRUCTION: &str = "<system-reminder>The conversation is about to be compacted to save space. Write a summary that lets you continue the work without the earlier messages. Don't call tools. If an earlier summary is included, update it: keep everything in it that is still true and add what is new; don't retell it from scratch. Use these sections:
 ## Goal
 What the user wants, with their constraints and preferences.
-## Progress
+## Decisions and why
+Choices made and the reasons for them.
+## State of the work
 What is done and what is in progress.
-## Decisions
-Choices made and why.
-## Files
-Files read or changed, and what changed in each.
+## Facts and numbers
+Names, paths, commands, exact error texts, measurements.
+## Open questions
+What is still unknown or waiting on the user.
 ## Next steps
 Exactly what to do next.
-Be specific: names, paths, commands, error messages. A request shown as `/name …` ran that skill, whose text isn't kept: load it again with the `skill` tool if the work still needs it. Keep the whole summary under about 1,500 tokens: the newest state matters more than the history, and command transcripts don't belong in it. Write in the user's language.</system-reminder>";
+Be specific: names, paths, commands, error messages. A request shown as `/name …` ran that skill, whose text isn't kept: load it again with the `skill` tool if the work still needs it. Write in the user's language.</system-reminder>";

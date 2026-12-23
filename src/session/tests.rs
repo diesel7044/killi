@@ -59,6 +59,9 @@ use serde_json::json;
 fn loaded(messages: Vec<Value>) -> Loaded {
     Loaded {
         messages,
+        numbers: Vec::new(),
+        next_message: 1,
+        failed_summaries: 0,
         tools: HashMap::new(),
         swarms: HashMap::new(),
         agents: HashMap::new(),
@@ -762,7 +765,9 @@ fn a_full_goal_snapshot_restores_its_state_deadline_and_reason() {
             "goal": "ship v2",
             "status": "blocked",
             "deadline_ms": 1_800_000,
-            "reason": "waiting for credentials"
+            "reason": "waiting for credentials",
+            "until_done": true,
+            "from_request": true
         }),
     ];
     fs::write(
@@ -778,6 +783,10 @@ fn a_full_goal_snapshot_restores_its_state_deadline_and_reason() {
     assert_eq!(goal.status, crate::goal::GoalStatus::Blocked);
     assert_eq!(goal.deadline_ms, Some(1_800_000));
     assert_eq!(goal.reason.as_deref(), Some("waiting for credentials"));
+    assert!(
+        goal.until_done && goal.from_request,
+        "the flags survive a resume"
+    );
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1218,4 +1227,34 @@ fn existing_session_folders_are_made_private() {
         fs::metadata(&nested).unwrap().permissions().mode() & 0o777,
         0o700
     );
+}
+
+#[test]
+fn sessions_of_the_home_folder_are_still_offered() {
+    let dir = crate::test_temp::TempDir::new("killi-list-merged");
+    let _home = crate::test_temp::Home::set(dir.path());
+    let home = dir.path().to_path_buf();
+    let work = home.join("Documents");
+    fs::create_dir_all(&work).unwrap();
+    let write = |folder: &Path, name: &str, prompt: &str| {
+        let logs = project_dir(folder);
+        fs::create_dir_all(&logs).unwrap();
+        let lines = [
+            json!({"type": "message", "message": {"role": "system", "content": "sys"}}),
+            json!({"type": "message", "message": {"role": "user", "content": prompt}}),
+        ];
+        fs::write(
+            logs.join(name),
+            lines.iter().map(|l| format!("{l}\n")).collect::<String>(),
+        )
+        .unwrap();
+    };
+    write(&home, "1-1.jsonl", "an old chat");
+    write(&work, "2-2.jsonl", "a new chat");
+    let listed = list_merged(&[&work, &home]);
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().any(|s| s.first_prompt == "an old chat"));
+    assert!(listed.iter().any(|s| s.first_prompt == "a new chat"));
+    let only_work = list_merged(&[&work]);
+    assert_eq!(only_work.len(), 1);
 }

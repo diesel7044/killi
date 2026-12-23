@@ -284,9 +284,10 @@ fn only_regular_files_of_readable_size_are_edited() {
         .unwrap()
         .set_len(MAX_READ + 1)
         .unwrap();
-    let out = edit(
+    let out = edit_with(
         &ctx,
         &json!({"path": "big.txt", "old_string": "a", "new_string": "b"}),
+        MAX_READ,
     );
     assert!(
         out.is_error && out.text.contains("too large to edit whole"),

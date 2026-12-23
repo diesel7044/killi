@@ -11,12 +11,20 @@ fn set_agent_line(path: &Path, key: &str, line: String) -> Result<()> {
 }
 
 fn set_agent_lines(path: &Path, changes: &[(&str, Option<String>)]) -> Result<()> {
+    set_table_lines(path, "agent", changes)
+}
+
+pub(super) fn set_table_lines(
+    path: &Path,
+    table_name: &str,
+    changes: &[(&str, Option<String>)],
+) -> Result<()> {
     let text =
         fs::read_to_string(path).with_context(|| format!("could not read {}", path.display()))?;
     let spans = table_spans(&text);
     let first = spans
         .iter()
-        .find(|(name, _)| name == "agent")
+        .find(|(name, _)| name == table_name)
         .map(|(_, span)| span.start);
     let mut out: Vec<String> = Vec::new();
     let mut header = None;
@@ -27,8 +35,8 @@ fn set_agent_lines(path: &Path, changes: &[(&str, Option<String>)]) -> Result<()
         let trimmed = text_line.trim();
         let table = table_of(&spans, n);
         let replaced = changes.iter().any(|(key, _)| {
-            (table == Some("agent") && sets_key(trimmed, key))
-                || (table.is_none() && sets_key(trimmed, &format!("agent.{key}")))
+            (table == Some(table_name) && sets_key(trimmed, key))
+                || (table.is_none() && sets_key(trimmed, &format!("{table_name}.{key}")))
         });
         if replaced {
             continue;
@@ -44,7 +52,7 @@ fn set_agent_lines(path: &Path, changes: &[(&str, Option<String>)]) -> Result<()
             Some(at) => at + 1,
             None => {
                 out.push(String::new());
-                out.push("[agent]".to_string());
+                out.push(format!("[{table_name}]"));
                 out.len()
             }
         };
@@ -53,7 +61,8 @@ fn set_agent_lines(path: &Path, changes: &[(&str, Option<String>)]) -> Result<()
         }
     }
     let new = format!("{}\n", out.join("\n"));
-    toml::from_str::<Config>(&new).context("setting [agent] would break the config")?;
+    toml::from_str::<Config>(&new)
+        .with_context(|| format!("setting [{table_name}] would break the config"))?;
     crate::fs_atomic::write(path, new.as_bytes(), None)
         .with_context(|| format!("could not write {}", path.display()))
 }
@@ -75,8 +84,8 @@ fn legacy_verbosity_line(agent: &AgentConfig) -> Option<String> {
     }
 }
 
-pub fn set_swarm(path: &Path, on: bool) -> Result<()> {
-    set_agent_line(path, "swarm", format!("swarm = {on}"))
+pub fn set_plan_mode(path: &Path, on: bool) -> Result<()> {
+    set_agent_line(path, "plan_mode", format!("plan_mode = {on}"))
 }
 
 pub fn set_verbosity(path: &Path, verbosity: crate::verbosity::Verbosity) -> Result<()> {
@@ -98,9 +107,6 @@ pub fn set_mode(path: &Path, mode: crate::mode::Mode) -> Result<()> {
 }
 
 pub fn set_swarm_parallel(path: &Path, parallel: usize) -> Result<()> {
-    set_agent_line(
-        path,
-        "swarm_parallel",
-        format!("swarm_parallel = {}", parallel.max(1)),
-    )
+    let line = (parallel > 0).then(|| format!("swarm_parallel = {parallel}"));
+    set_agent_lines(path, &[("swarm_parallel", line)])
 }

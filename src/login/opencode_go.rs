@@ -36,14 +36,22 @@ pub(crate) struct Outcome {
 }
 
 pub(crate) async fn add(key: Option<&str>) -> Result<Outcome> {
-    add_with(key, None).await
+    add_with(None, key, None).await
 }
 
 pub(crate) async fn add_env(env: &str, key: &str) -> Result<Outcome> {
-    add_with(None, Some((env, key))).await
+    add_with(None, None, Some((env, key))).await
 }
 
-async fn add_with(key: Option<&str>, env: Option<(&str, &str)>) -> Result<Outcome> {
+pub(crate) async fn add_named(wanted: Option<&str>, key: Option<&str>) -> Result<Outcome> {
+    add_with(wanted, key, None).await
+}
+
+async fn add_with(
+    wanted: Option<&str>,
+    key: Option<&str>,
+    env: Option<(&str, &str)>,
+) -> Result<Outcome> {
     let http = super::http_client()?;
     let mut notes = Vec::new();
     let inline = key.is_some();
@@ -90,12 +98,15 @@ async fn add_with(key: Option<&str>, env: Option<(&str, &str)>) -> Result<Outcom
     }
     let ids: Vec<String> = models.iter().map(|model| model.id.clone()).collect();
     let mut added = crate::config::add_models(&Additions {
-        name: "opencode-go".into(),
-        ours,
+        name: wanted
+            .map(crate::config::custom_name)
+            .unwrap_or_else(|| "opencode-go".into()),
+        ours: if wanted.is_some() { |_| false } else { ours },
         provider,
         models,
         comment: "OpenCode Go, signed in with `killi login opencode-go`.",
     })?;
+
     let config = crate::config::Config::load()?;
     let keep = crate::config::kept_models(&config, &added.provider, &ids);
     added.dropped = crate::config::remove_models(&added.path, &added.provider, &keep)?;

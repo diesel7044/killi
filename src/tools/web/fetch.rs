@@ -1,6 +1,15 @@
 use super::*;
 
 pub async fn fetch_url(ctx: &Context, args: &Value) -> Output {
+    fetch_url_with(ctx, args, max_download(), Manners::polite()).await
+}
+
+pub(super) async fn fetch_url_with(
+    ctx: &Context,
+    args: &Value,
+    download_cap: usize,
+    manners: Manners,
+) -> Output {
     let Some(url) = args.get("url").and_then(Value::as_str) else {
         return Output::error("fetch_url needs `url`.");
     };
@@ -19,6 +28,12 @@ pub async fn fetch_url(ctx: &Context, args: &Value) -> Output {
             Err(e) => Output::error(e),
         };
     }
+    if manners.cache
+        && !raw
+        && let Some(text) = page_cache::get(&url)
+    {
+        return shown(ctx, &text);
+    }
     let client = match reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .timeout(Duration::from_secs(30))
@@ -27,11 +42,36 @@ pub async fn fetch_url(ctx: &Context, args: &Value) -> Output {
         Ok(client) => client,
         Err(e) => return Output::error(format!("Could not create an HTTP client: {e}")),
     };
-    let response = match client.get(&url).send().await {
-        Ok(response) => response,
-        Err(e) => return Output::error(format!("Could not fetch {url}: {}", fetch_error(&e))),
-    };
+    match read(ctx, &client, &url, download_cap, manners, raw).await {
+        Ok(text) => {
+            if manners.cache && !raw {
+                page_cache::put(&url, &text);
+            }
+            shown(ctx, &text)
+        }
+        Err(output) => output,
+    }
+}
+
+async fn read(
+    ctx: &Context,
+    client: &reqwest::Client,
+    url: &str,
+    download_cap: usize,
+    manners: Manners,
+    raw: bool,
+) -> Result<String, Output> {
+    if !raw
+        && let Some(door) = page_doors::door(url)
+        && let Some(text) = door_text(client, &door, manners, download_cap).await
+    {
+        return Ok(text);
+    }
+    let response = get(client, url, manners, ACCEPT)
+        .await
+        .map_err(Output::error)?;
     let status = response.status();
+    let challenged = response.headers().contains_key("cf-mitigated");
     let kind = response
         .headers()
         .get("content-type")
@@ -46,54 +86,185 @@ pub async fn fetch_url(ctx: &Context, args: &Value) -> Output {
             .is_some_and(|u| u.to_ascii_lowercase().ends_with(".pdf"));
 
     if status.is_success() && !kind.is_empty() && !is_text(&kind) && !is_pdf {
-        return Output::error(format!(
+        return Err(Output::error(format!(
             "{url} is `{kind}`, not text. PDFs aside, fetch_url only shows text, including HTML."
-        ));
+        )));
     }
-    let bytes = match capped_body(response).await {
-        Ok(bytes) => bytes,
-        Err(e) => return Output::error(format!("Could not read {url}: {}", fetch_error(&e))),
+    if status.is_success() && is_pdf {
+        let bytes = match capped_body(response, download_cap).await {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return Err(Output::error(format!(
+                    "Could not read {url}: {}",
+                    fetch_error(&e)
+                )));
+            }
+        };
+        let output = pdf_text(ctx, &bytes, url).await;
+        return if output.is_error {
+            Err(output)
+        } else {
+            Ok(output.text)
+        };
+    }
+    let html = kind.contains("html");
+    let text = if html {
+        match page_read::read_html(response, download_cap).await {
+            Ok(text) => text,
+            Err(e) => {
+                return Err(Output::error(format!(
+                    "Could not read {url}: {}",
+                    fetch_error(&e)
+                )));
+            }
+        }
+    } else {
+        match capped_body(response, download_cap).await {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(e) => {
+                return Err(Output::error(format!(
+                    "Could not read {url}: {}",
+                    fetch_error(&e)
+                )));
+            }
+        }
     };
+    if challenged || human_check(&text, status.as_u16()) {
+        return Err(Output::error(format!(
+            "{url} wants a human there (a bot check or captcha); use another source, or the site's own feed or API."
+        )));
+    }
     if !status.is_success() {
-        let page = String::from_utf8_lossy(&bytes);
-        let title = html_title(&page);
+        let title = html_title(&text);
         let summary = match title {
-            Some(title) => format!("{title} — {}", truncate(&plain(&page), 300)),
-            None => truncate(&plain(&page), 400).to_string(),
+            Some(title) => format!("{title} - {}", truncate(&plain(&text), 300)),
+            None => truncate(&plain(&text), 400).to_string(),
         };
         let hint = if status.as_u16() == 404 {
-            " The address is likely wrong; do not guess variants — find the real URL with web_search."
+            " The address is likely wrong; do not guess variants - find the real URL with web_search."
         } else {
             ""
         };
-        return Output::error(format!("{url} answered HTTP {status}: {summary}{hint}"));
+        return Err(Output::error(format!(
+            "{url} answered HTTP {status}: {summary}{hint}"
+        )));
     }
-    if is_pdf {
-        return pdf_text(ctx, &bytes, &url).await;
-    }
-    let text = String::from_utf8_lossy(&bytes).into_owned();
-    if kind.contains("html") || (kind.is_empty() && looks_like_html(&bytes)) {
+    if html || (kind.is_empty() && looks_like_html(text.as_bytes())) {
         if raw {
-            return shown(ctx, &text);
+            return Ok(text);
         }
+        let data = page_data::embedded(&text, &final_url);
         if let Some(article) = extract(text, final_url.clone())
             .await
             .filter(|a| a.len() >= MIN_READABLE)
         {
-            return shown(ctx, &article);
+            return Ok(article);
         }
-
+        if let Some(data) = data {
+            return Ok(data);
+        }
         return match render(&final_url).await {
-            Ok(dom) => page(ctx, dom, &final_url, false).await,
-            Err(_) => Output::error(format!(
+            Ok(dom) => match extract(dom, final_url.clone()).await {
+                Some(article) => Ok(article),
+                None => Err(Output::error(format!(
+                    "Could not find readable text in {url}."
+                ))),
+            },
+            Err(_) => Err(Output::error(format!(
                 "Could not find readable text in {url}. It may need JavaScript; try render."
-            )),
+            ))),
         };
     }
     if kind.is_empty() || is_text(&kind) {
-        return shown(ctx, &text);
+        return Ok(text);
     }
-    Output::error(format!("{url} is `{kind}`, not text."))
+    Err(Output::error(format!("{url} is `{kind}`, not text.")))
+}
+
+async fn door_text(
+    client: &reqwest::Client,
+    door: &page_doors::Door,
+    manners: Manners,
+    download_cap: usize,
+) -> Option<String> {
+    let accept = door.accept.unwrap_or("application/json");
+    let response = get(client, &door.url, manners, accept).await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let bytes = capped_body(response, download_cap).await.ok()?;
+    let body = String::from_utf8_lossy(&bytes);
+    (door.format)(&body)
+}
+
+async fn get(
+    client: &reqwest::Client,
+    url: &str,
+    manners: Manners,
+    accept: &str,
+) -> Result<reqwest::Response, String> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("Bad URL {url}: {e}"))?;
+    if manners.robots
+        && let Some(line) = page_robots::refusal(client, &parsed, manners).await
+    {
+        return Err(line);
+    }
+    let host = page_robots::authority(&parsed);
+    let mut retried = false;
+    loop {
+        if manners.throttle {
+            page_robots::wait_turn(&host).await;
+        }
+        let response = client
+            .get(url)
+            .header(reqwest::header::ACCEPT, accept)
+            .send()
+            .await
+            .map_err(|e| format!("Could not fetch {url}: {}", fetch_error(&e)))?;
+        if !retried && let Some(wait) = retry_after(&response) {
+            tokio::time::sleep(wait).await;
+            retried = true;
+            continue;
+        }
+        return Ok(response);
+    }
+}
+
+fn retry_after(response: &reqwest::Response) -> Option<Duration> {
+    if !matches!(response.status().as_u16(), 429 | 503) {
+        return None;
+    }
+    let value = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?;
+    let secs: u64 = value.trim().parse().ok()?;
+    if secs <= 10 {
+        Some(Duration::from_secs(secs))
+    } else {
+        None
+    }
+}
+
+fn human_check(text: &str, status: u16) -> bool {
+    let mut end = text.len().min(200_000);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let head = text[..end].to_ascii_lowercase();
+    const STRONG: [&str; 5] = [
+        "just a moment...",
+        "checking your browser",
+        "cf-challenge",
+        "cf_chl_opt",
+        "attention required! | cloudflare",
+    ];
+    if STRONG.iter().any(|marker| head.contains(marker)) {
+        return true;
+    }
+    (status == 403 || status == 503)
+        && (head.contains("captcha") || head.contains("verify you are human"))
 }
 
 pub(super) fn fetch_error(error: &reqwest::Error) -> String {
@@ -105,7 +276,7 @@ pub(super) fn fetch_error(error: &reqwest::Error) -> String {
         || detail.contains("Name or service not known")
         || detail.contains("nodename nor servname")
     {
-        " The domain does not resolve — the host name is likely wrong or invented. Do not retry spelling variants; find the real domain with web_search."
+        " The domain does not resolve - the host name is likely wrong or invented. Do not retry spelling variants; find the real domain with web_search."
     } else if error.is_connect() {
         " The site could not be reached (connection refused or network down); do not retry the same address repeatedly."
     } else if detail.contains("certificate") || detail.contains("tls") || detail.contains("SSL") {
@@ -116,7 +287,9 @@ pub(super) fn fetch_error(error: &reqwest::Error) -> String {
     format!("{detail}.{hint}")
 }
 
-const PDF_TIMEOUT: Duration = Duration::from_secs(60);
+fn pdf_timeout() -> Duration {
+    crate::limits::secs(crate::limits::get().web_pdf_timeout)
+}
 
 async fn pdf_text(ctx: &Context, bytes: &[u8], url: &str) -> Output {
     let nanos = std::time::SystemTime::now()
@@ -147,7 +320,7 @@ async fn pdf_text(ctx: &Context, bytes: &[u8], url: &str) -> Output {
         Err(e) => return Output::error(format!("Could not run pdftotext on {url}: {e}")),
     };
     let _tracked = child.id().map(track);
-    match tokio::time::timeout(PDF_TIMEOUT, child.wait_with_output()).await {
+    match tokio::time::timeout(pdf_timeout(), child.wait_with_output()).await {
         Ok(Ok(out)) if out.status.success() => {
             let text = String::from_utf8_lossy(&out.stdout).into_owned();
             if text.trim().is_empty() {
@@ -165,7 +338,7 @@ async fn pdf_text(ctx: &Context, bytes: &[u8], url: &str) -> Output {
         Ok(Err(e)) => Output::error(format!("Could not run pdftotext on {url}: {e}")),
         Err(_) => Output::error(format!(
             "{url} is a PDF pdftotext took more than {} s to read.",
-            PDF_TIMEOUT.as_secs()
+            pdf_timeout().as_secs()
         )),
     }
 }
@@ -177,12 +350,15 @@ fn is_text(kind: &str) -> bool {
         || kind.contains("xml")
 }
 
-async fn capped_body(mut response: reqwest::Response) -> reqwest::Result<Vec<u8>> {
+async fn capped_body(
+    mut response: reqwest::Response,
+    max_download: usize,
+) -> reqwest::Result<Vec<u8>> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await? {
-        let room = MAX_DOWNLOAD - body.len();
+        let room = max_download.saturating_sub(body.len());
         body.extend_from_slice(&chunk[..chunk.len().min(room)]);
-        if body.len() >= MAX_DOWNLOAD {
+        if body.len() >= max_download {
             break;
         }
     }
@@ -213,7 +389,11 @@ async fn page(ctx: &Context, dom: String, url: &str, raw: bool) -> Output {
 }
 
 pub(super) fn shown(ctx: &Context, text: &str) -> Output {
-    let shown = truncate(text, MAX_BYTES);
+    shown_with(ctx, text, max_bytes())
+}
+
+pub(super) fn shown_with(ctx: &Context, text: &str, bytes_cap: usize) -> Output {
+    let shown = truncate(text, bytes_cap);
     let more = text.len() - shown.len();
     if more == 0 {
         return Output::ok(text.to_string()).brief(format!("{} KB", text.len() / 1024));

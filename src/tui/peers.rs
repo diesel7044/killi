@@ -168,7 +168,7 @@ impl App {
                 .then(|| agent.user_prompts().pop())
                 .flatten();
             live.update(|e| {
-                e.model = agent.model_alias().to_string();
+                live::note_model(e, &agent.client().model);
                 e.log = agent.session.log_path.clone();
                 e.branch = branch;
                 if let Some(prompt) = resumed {

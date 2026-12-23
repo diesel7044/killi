@@ -42,7 +42,6 @@ pub enum Event {
         effort: String,
         what: String,
     },
-
     Swarm {
         id: String,
         description: String,
@@ -95,17 +94,14 @@ pub type Steered = (String, Vec<Image>);
 pub struct Controls {
     pub steer: Rc<RefCell<VecDeque<Steered>>>,
     pub plan: Rc<Cell<bool>>,
-
-    pub swarm: Rc<Cell<bool>>,
-
     pub verbosity: Rc<Cell<crate::verbosity::Verbosity>>,
 
     pub skydive: Rc<Cell<Option<i32>>>,
 
     pub mode: Rc<Cell<crate::mode::Mode>>,
-
+    pub changed: Rc<Cell<bool>>,
+    pub end_thinking: Rc<tokio::sync::Notify>,
     pub goal: Rc<RefCell<Option<crate::goal::Goal>>>,
-
     pub interactive: bool,
 
     pub aside: Rc<RefCell<Aside>>,
@@ -186,6 +182,10 @@ impl Aside {
                 None => bail!("the model sent no continuation of the draft"),
             }
         }
+    }
+
+    pub fn client(&self) -> Option<&Rc<Client>> {
+        self.client.as_ref()
     }
 
     pub fn waiting(&self) -> Option<String> {
@@ -391,6 +391,7 @@ pub struct Settings {
     pub swarm_parallel: usize,
 
     pub subagent_timeout: Duration,
+    pub persistent_minutes: u32,
     pub search: crate::tools::SearchSettings,
     pub skills: Skills,
     pub hooks: Rc<HooksConfig>,
@@ -403,6 +404,7 @@ pub struct Settings {
     pub max_steps_interactive: Option<u32>,
 
     pub peer_task: bool,
+    pub global_max_subagents: usize,
 
     pub orchestrator: bool,
 }

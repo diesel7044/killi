@@ -441,8 +441,11 @@ fn queued_messages_come_back_with_their_images() {
 fn a_failed_command_shows_its_gist_and_the_hint_its_kind_earns() {
     let mut app = test_app();
     let busy = anyhow::Error::new(ProviderError {
+        wait: None,
         status: Some(503),
         kind: ErrorKind::Other,
+        needs: None,
+        fits: None,
         message: "busy".into(),
         attempts: 1,
         advice: String::new(),
@@ -457,8 +460,11 @@ fn a_failed_command_shows_its_gist_and_the_hint_its_kind_earns() {
     assert!(shown.contains("Compaction failed: busy"), "{shown}");
     app.pending.clear();
     let overflow = anyhow::Error::new(ProviderError {
+        wait: None,
         status: None,
         kind: ErrorKind::Overflow,
+        needs: None,
+        fits: None,
         message: "too long".into(),
         attempts: 1,
         advice: String::new(),
@@ -551,12 +557,12 @@ fn the_model_picker_explains_when_the_filter_hides_every_keyed_model() {
 }
 
 #[test]
-fn the_swarm_argument_menu_offers_modes_and_parallel_counts() {
+fn the_swarm_argument_menu_offers_parallel_counts() {
     let mut app = test_app();
     app.editor.insert("/swarm ");
     let menu = app.suggestions().expect("swarm arguments");
     let values: Vec<&str> = menu.items.iter().map(|item| item.value.as_str()).collect();
-    assert!(values.contains(&"on") && values.contains(&"off"));
+    assert!(!values.contains(&"on") && !values.contains(&"off"));
     assert!(values.contains(&"parallel 8"), "{values:?}");
 }
 
@@ -594,9 +600,8 @@ fn the_model_picker_skips_models_whose_provider_has_no_key() {
 }
 
 #[test]
-fn the_status_line_keeps_the_context_figure_before_swarm() {
+fn the_status_line_keeps_the_context_figure() {
     let mut app = test_app();
-    app.controls.swarm.set(true);
     app.status = Status {
         model: "qwen3.7-plus".into(),
         thinking: "high".into(),
@@ -1374,6 +1379,12 @@ fn a_full_live_area_shrinks_tasks_and_queue_before_the_running_call() {
         started: Instant::now(),
     });
     app.queued = vec!["first".into(), "second".into()];
+    for text in ["first", "second"] {
+        app.controls
+            .steer
+            .borrow_mut()
+            .push_back((text.into(), Vec::new()));
+    }
     app.todos = (0..8)
         .map(|n| Todo {
             content: format!("task {n}"),
@@ -1735,7 +1746,12 @@ fn the_busy_menu_offers_skills_and_skills_queue_their_prompt() {
         )
         .unwrap();
     }
-    app.skills = crate::skills::Skills::discover(dir.path(), &["no-such-dir".to_string()]);
+    let skills_dir = dir
+        .path()
+        .join(".agents/skills")
+        .to_string_lossy()
+        .into_owned();
+    app.skills = crate::skills::Skills::discover(dir.path(), &[skills_dir]);
     app.editor.clear();
     app.editor.insert("/demo-skill make one");
     app.send_busy();
@@ -2152,7 +2168,7 @@ fn the_custom_flow_collects_its_answers_and_the_tick_picker_saves_them() {
         ],
         0,
     );
-    picker.multi = true;
+    picker.multi = Some(MultiFor::CustomModels);
     app.picker = Some(picker);
     assert!(matches!(
         app.on_key_picker(key(KeyCode::Enter)),
@@ -2188,7 +2204,7 @@ fn the_custom_flow_collects_its_answers_and_the_tick_picker_saves_them() {
         vec![("gpt-4o".into(), String::new(), PickerChoice::Stay)],
         0,
     );
-    picker.multi = true;
+    picker.multi = Some(MultiFor::CustomModels);
     app.picker = Some(picker);
     app.on_key_picker(key(KeyCode::Esc));
     assert!(app.custom.is_none() && app.picker.is_none());
@@ -2250,6 +2266,42 @@ fn esc_during_a_command_drops_what_was_typed_and_says_so() {
     app.restore_queued(&Ended::Interrupted);
     assert_eq!(app.queued, ["now"]);
     assert_eq!(app.controls.steer.borrow().len(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_message_typed_while_the_snapshot_finishes_waits_with_its_row() {
+    use futures_util::stream;
+    let mut app = test_app();
+    app.busy = Some(Instant::now());
+    app.editor.insert("later");
+    let enter = TermEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let mut keys = stream::iter(vec![Ok(enter)]).chain(stream::pending());
+    let (done, finished) = oneshot::channel::<()>();
+    let snap = async {
+        let _ = finished.await;
+        Ok(Err(anyhow::anyhow!("git failed")))
+    };
+    let cancel = crate::snapshot::Cancel::default();
+    {
+        let waiting = run::finish_snapshot(&mut app, &mut keys, snap, &cancel);
+        tokio::pin!(waiting);
+        tokio::select! {
+            _ = &mut waiting => panic!("the snapshot hasn't finished"),
+            () = tokio::task::yield_now() => {}
+        }
+        drop(done);
+        let _ = waiting.await.unwrap();
+    }
+    assert_eq!(app.queued, ["later"]);
+    assert_eq!(app.controls.steer.borrow().len(), 1);
+    assert!(app.editor.is_empty(), "the message left the prompt");
+    let (live, _, _) = app.live();
+    let shown = live
+        .iter()
+        .map(|row| unstyled(row))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(shown.contains("waiting: later"), "{shown}");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2366,7 +2418,7 @@ async fn the_status_line_follows_a_model_the_agent_moved_to() {
     app.status.model = "primary".into();
     app.status.backup = Some("test".into());
     follow_model(&mut app, &agent, &Config::default());
-    assert_eq!(app.status.model, agent.model_display());
+    assert_eq!(app.status.model, agent.model_display_with_key());
     assert_eq!(app.status.backup, None);
 }
 
@@ -2626,4 +2678,110 @@ fn image_setup_custom_asks_for_its_url_and_checks_it() {
     app.image_answer("http://localhost:8080/v1/", false);
     let flow = app.image.as_ref().expect("on to the model");
     assert_eq!(flow.base_url.as_deref(), Some("http://localhost:8080/v1"));
+}
+
+#[test]
+fn plan_mode_follows_the_toggle_and_the_agent_when_a_turn_ends() {
+    let home = crate::test_temp::TempDir::new("killi-plan-save");
+    let _guard = crate::test_temp::Home::set(home.path());
+    let dir = crate::config::killi_home();
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    std::fs::write(&path, "[agent]\nswarm = true\n").unwrap();
+
+    let mut app = test_app();
+    app.toggle_plan();
+    assert!(app.controls.plan.get() && app.saved_plan);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("plan_mode = true"), "{text}");
+
+    app.controls.plan.set(false);
+    app.sync_saved_plan();
+    assert!(!app.saved_plan);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("plan_mode = false"), "{text}");
+
+    app.sync_saved_plan();
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(after, text);
+}
+
+#[test]
+fn provider_key_commands_parse_from_their_arguments() {
+    use crate::tui::{ProviderArg, parse_arg};
+    assert_eq!(parse_arg(""), Ok((String::new(), ProviderArg::Add)));
+    assert_eq!(
+        parse_arg("opencode-go"),
+        Ok(("opencode-go".into(), ProviderArg::Add))
+    );
+    assert_eq!(
+        parse_arg("  opencode-go   key  "),
+        Ok(("opencode-go".into(), ProviderArg::AddKey))
+    );
+    assert_eq!(
+        parse_arg("opencode-go keys"),
+        Ok(("opencode-go".into(), ProviderArg::Keys))
+    );
+    assert_eq!(
+        parse_arg("opencode-go key remove 3"),
+        Ok(("opencode-go".into(), ProviderArg::RemoveKey(3)))
+    );
+    assert!(parse_arg("opencode-go key remove x").is_err());
+    assert!(parse_arg("opencode-go key add 2").is_err());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_extra_provider_key_is_asked_masked_and_stays_out_of_the_transcript() {
+    let config: crate::config::Config = toml::from_str(
+        "[providers.tui-extra]\ntype = \"openai\"\napi_key = \"first-secret\"\napi_keys = [\"added-secret\"]\n",
+    )
+    .unwrap();
+    let mut app = test_app();
+    app.provider_add_key(&config, "tui-extra");
+    assert!(app.asking.as_ref().is_some_and(|ask| ask.secret));
+    let answer = "masked-secret";
+    let key = |code| TermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
+    for c in answer.chars() {
+        assert!(matches!(
+            app.on_key_idle(key(KeyCode::Char(c))).await,
+            Idle::Continue
+        ));
+    }
+    assert!(
+        matches!(
+            app.on_key_idle(key(KeyCode::Enter)).await,
+            Idle::Input(Input::ProviderKey(name, typed))
+                if name == "tui-extra" && typed == answer
+        ),
+        "the key goes to its own write, not the transcript"
+    );
+    let shown = app.pending.join("\n");
+    for secret in ["first-secret", "added-secret", "masked-secret"] {
+        assert!(!shown.contains(secret), "a key was shown: {shown}");
+    }
+}
+
+#[test]
+fn provider_keys_lists_numbers_and_states_without_any_key_text() {
+    crate::config::KeyRing::forget("tui-keys-listing");
+    let config: crate::config::Config = toml::from_str(
+        "[providers.tui-keys-listing]\ntype = \"openai\"\napi_key = \"first-secret\"\napi_keys = [\"added-secret\"]\n",
+    )
+    .unwrap();
+    let mut app = test_app();
+    app.provider_keys(&config, "tui-keys-listing");
+    let shown = app.pending.join("\n");
+    assert!(
+        shown.contains("key 1") && shown.contains("key 2"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("works, in use") && shown.contains("works,"),
+        "{shown}"
+    );
+    assert!(shown.contains("live session(s)"), "{shown}");
+    assert!(shown.contains("failover"), "{shown}");
+    for secret in ["first-secret", "added-secret"] {
+        assert!(!shown.contains(secret), "a key was listed: {shown}");
+    }
 }

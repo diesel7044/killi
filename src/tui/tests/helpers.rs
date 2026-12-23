@@ -384,19 +384,22 @@ fn search_options_list_the_services_and_mark_the_one_in_use() {
             .collect::<Vec<_>>()
     };
     let options = search_options(&crate::config::SearchConfig::default());
-    assert_eq!(names(&options), ["brave", "tavily", "keenable", "searxng"]);
+    assert_eq!(
+        names(&options),
+        ["auto", "brave", "tavily", "keenable", "searxng"]
+    );
     assert!(options[0].1.contains("in use"));
     let searxng = crate::config::SearchConfig {
         provider: Some("searxng".into()),
         ..Default::default()
     };
-    assert!(search_options(&searxng)[3].1.contains("in use"));
+    assert!(search_options(&searxng)[4].1.contains("in use"));
     assert!(!search_options(&searxng)[0].1.contains("in use"));
     let keenable = crate::config::SearchConfig {
         provider: Some("keenable".into()),
         ..Default::default()
     };
-    assert!(search_options(&keenable)[2].1.contains("in use"));
+    assert!(search_options(&keenable)[3].1.contains("in use"));
 }
 
 #[test]
@@ -429,13 +432,16 @@ fn a_spent_quota_points_to_another_model_not_to_waiting_a_moment() {
 #[test]
 fn hint_follows_status_not_digits() {
     let overflow = anyhow::Error::new(ProviderError {
+        wait: None,
         status: Some(500),
         kind: ErrorKind::Other,
+        needs: None,
+        fits: None,
         message: "prompt is too long: 214013 tokens".to_string(),
         attempts: 1,
         advice: String::new(),
     });
-    let hint = error_hint(&overflow).unwrap_or("");
+    let hint = error_hint(&overflow).unwrap_or_default();
     assert!(
         !hint.contains("api_key"),
         "digits in the text are not a 401: {hint}"
@@ -445,8 +451,11 @@ fn hint_follows_status_not_digits() {
         "digits alone hint at nothing"
     );
     let auth = anyhow::Error::new(ProviderError {
+        wait: None,
         status: Some(401),
         kind: ErrorKind::Auth,
+        needs: None,
+        fits: None,
         message: "bad key".to_string(),
         attempts: 1,
         advice: String::new(),
@@ -639,4 +648,23 @@ fn a_closed_pipe_reads_as_a_gone_terminal() {
     );
     unsafe { libc::close(fds[0]) };
     assert!(terminal_gone(-1), "a bad descriptor reads as gone too");
+}
+
+#[test]
+fn old_mode_names_point_to_their_replacements() {
+    use super::super::commands;
+    let efforts = ["off", "high"];
+    assert_eq!(
+        commands::effort_named("m/x", &efforts, "ultra"),
+        Err("That old thinking mode is gone: delegation is always on; pick a thinking level with /effort.".into())
+    );
+    assert_eq!(
+        commands::effort_named("m/x", &efforts, "ultracode"),
+        Err("That old thinking mode is gone: delegation is always on; pick a thinking level with /effort.".into())
+    );
+    assert_eq!(
+        commands::effort_named("m/x", &efforts, "persistent 30"),
+        Err("Use /until-done [minutes|off] to work until done.".into())
+    );
+    assert!(commands::effort_named("m/x", &efforts, "high 30").is_err());
 }

@@ -61,9 +61,10 @@ impl Agent {
         };
         let mut text = match task.state {
             BgState::Queued => format!(
-                "Task {id} (“{}”) is waiting for a free slot ({}s): {MAX_BACKGROUND} background subagents run at once.",
+                "Task {id} (“{}”) is waiting for a free slot ({}s): {} background subagents run at once.",
                 task.label,
-                task.secs()
+                task.secs(),
+                max_background()
             ),
             _ => {
                 let members = if task.members > 1 {

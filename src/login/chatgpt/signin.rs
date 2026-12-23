@@ -1,7 +1,7 @@
 use super::*;
 use std::io::IsTerminal;
 
-use crate::config::{Additions, Config};
+use crate::config::{Additions, Config, killi_home};
 use anyhow::{Context, anyhow, bail};
 
 pub async fn offer(model: Option<&str>) -> Result<()> {
@@ -23,7 +23,15 @@ pub async fn offer(model: Option<&str>) -> Result<()> {
 }
 
 pub async fn login() -> Result<()> {
-    let path = credentials_path();
+    login_for(None).await
+}
+
+pub async fn login_for(provider_name: Option<&str>) -> Result<()> {
+    let provider = provider_name
+        .map(crate::config::custom_name)
+        .unwrap_or_else(|| "chatgpt".to_string());
+    let path = credentials_path_for(&provider);
+
     let mut saved = Credentials::load(&path)?.unwrap_or_default();
     if saved.ext_agent_host_id.is_empty() {
         saved.ext_agent_host_id = format!("urn:uuid:{}", uuid_v4()?);
@@ -118,8 +126,12 @@ pub async fn login() -> Result<()> {
         Ok(models) if !models.is_empty() => println!(
             "{}",
             crate::config::add_models(&Additions {
-                name: "chatgpt".into(),
-                ours: |provider| provider.kind == "chatgpt",
+                name: provider.clone(),
+                ours: if provider == "chatgpt" {
+                    |p| p.kind == "chatgpt"
+                } else {
+                    |_| false
+                },
                 provider: toml::Table::from_iter([(
                     "type".to_string(),
                     toml::Value::from("chatgpt")
@@ -130,7 +142,8 @@ pub async fn login() -> Result<()> {
             .report()
         ),
         Ok(_) => eprintln!(
-            "killi: your plan listed no models; add them to ~/.killi/config.toml under a `type = \"chatgpt\"` provider"
+            "killi: your plan listed no models; add them to {} under a `type = \"chatgpt\"` provider",
+            crate::config::place::display(&killi_home().join("config.toml"))
         ),
         Err(error) => eprintln!("killi: could not list your plan's models: {error:#}"),
     }
@@ -138,7 +151,15 @@ pub async fn login() -> Result<()> {
 }
 
 pub async fn logout() -> Result<()> {
-    let path = credentials_path();
+    logout_for(None).await
+}
+
+pub async fn logout_for(provider_name: Option<&str>) -> Result<()> {
+    let provider = provider_name
+        .map(crate::config::custom_name)
+        .unwrap_or_else(|| "chatgpt".to_string());
+    let path = credentials_path_for(&provider);
+
     let mut credentials = Credentials::load(&path)?.unwrap_or_default();
     if credentials.access_token.is_empty() && credentials.refresh_token.is_empty() {
         println!("killi isn't signed in to ChatGPT.");

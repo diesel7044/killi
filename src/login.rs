@@ -5,10 +5,12 @@ mod muse_code;
 mod opencode_go;
 
 pub(crate) use commandcode::{
-    add as commandcode_add, offer as commandcode_offer, signed_in as commandcode_signed_in,
+    add as commandcode_add, add_named as commandcode_add_named, offer as commandcode_offer,
+    signed_in as commandcode_signed_in,
 };
 pub(crate) use opencode_go::{
-    add as opencode_go_add, add_env as opencode_go_add_env, signed_in as opencode_go_signed_in,
+    add as opencode_go_add, add_env as opencode_go_add_env, add_named as opencode_go_add_named,
+    signed_in as opencode_go_signed_in,
 };
 
 use std::fs;
@@ -77,16 +79,36 @@ impl Service {
 }
 
 pub async fn login(name: Option<&str>) -> Result<()> {
+    let (name, profile) = split_profile(name);
     match pick(name, &Service::ALL, "Sign in to")? {
-        Service::ChatGpt => chatgpt::login().await,
+        Service::ChatGpt => {
+            chatgpt::login_for(
+                profile
+                    .as_deref()
+                    .map(|p| format!("chatgpt-{p}"))
+                    .as_deref(),
+            )
+            .await
+        }
         Service::OpencodeGo => opencode_go::login().await,
         Service::MuseCode => muse_code::login(),
         Service::CommandCode => commandcode::login().await,
-        Service::Grok => grok::login().await,
+        Service::Grok => {
+            grok::login_for(profile.as_deref().map(|p| format!("grok-{p}")).as_deref()).await
+        }
     }
 }
 
 pub async fn logout(name: Option<&str>) -> Result<()> {
+    if let Some((service, profile)) = name.and_then(split_named) {
+        return match service {
+            "chatgpt" => chatgpt::logout_for(Some(&format!("chatgpt-{profile}"))).await,
+            "grok" => grok::logout_for(Some(&format!("grok-{profile}"))).await,
+            _ => Err(anyhow!(
+                "`{service}` has no named sign-ins; use `killi logout {service}`"
+            )),
+        };
+    }
     let signed: Vec<Service> = Service::ALL
         .into_iter()
         .filter(|service| service.signed_in())
@@ -101,6 +123,19 @@ pub async fn logout(name: Option<&str>) -> Result<()> {
         Service::MuseCode => muse_code::logout(),
         Service::CommandCode => commandcode::logout(),
         Service::Grok => grok::logout().await,
+    }
+}
+
+fn split_named(name: &str) -> Option<(&str, &str)> {
+    let (service, profile) = name.split_once(':')?;
+    (!service.trim().is_empty() && !profile.trim().is_empty())
+        .then(|| (service.trim(), profile.trim()))
+}
+
+fn split_profile(name: Option<&str>) -> (Option<&str>, Option<String>) {
+    match name.and_then(split_named) {
+        Some((service, profile)) => (Some(service), Some(profile.to_string())),
+        None => (name, None),
     }
 }
 

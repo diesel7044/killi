@@ -3,7 +3,7 @@ use super::{prune_choices, session_prompts};
 
 impl App {
     pub(in crate::tui) fn open_session_picker(&mut self, cwd: &Path) {
-        let sessions = crate::session::list(cwd);
+        let sessions = crate::session::list_merged(&[cwd, &self.opened_from]);
         if sessions.is_empty() {
             self.notice("No earlier sessions in this folder.");
             return;
@@ -71,12 +71,12 @@ impl App {
     }
 
     pub(in crate::tui) fn open_model_picker(&mut self, config: &Config, pick: ModelPick) {
-        let chosen = match pick {
+        let chosen = match &pick {
             ModelPick::Session => self.status.model_alias.clone(),
             ModelPick::Backup => self.status.backup_alias.clone().unwrap_or_default(),
             ModelPick::Advisor => config.advisor_model.clone().unwrap_or_default(),
         };
-        let surface = match pick {
+        let surface = match &pick {
             ModelPick::Advisor => crate::config::Surface::Advisor,
             ModelPick::Session | ModelPick::Backup => crate::config::Surface::Root,
         };
@@ -90,14 +90,18 @@ impl App {
             })
             .map(|(alias, model)| {
                 let current = if *alias == chosen { " · current" } else { "" };
-                let choice = match pick {
+                let rest = config
+                    .resting(alias)
+                    .map(|rest| format!(" · resting until {}", rest.label()))
+                    .unwrap_or_default();
+                let choice = match &pick {
                     ModelPick::Session => PickerChoice::Model(alias.clone()),
                     ModelPick::Backup => PickerChoice::BackupModel(alias.clone()),
                     ModelPick::Advisor => PickerChoice::Advisor(alias.clone()),
                 };
                 (
                     config.display_name(alias).to_string(),
-                    format!("{}{current}", model.provider),
+                    format!("{}{current}{rest}", model.provider),
                     choice,
                 )
             })
@@ -124,19 +128,24 @@ impl App {
                 PickerChoice::Advisor("off".to_string()),
             ));
         }
-        let selected = options.iter().position(|(_, _, c)| matches!(c, PickerChoice::Model(a) | PickerChoice::BackupModel(a) | PickerChoice::Advisor(a) if *a == chosen)).unwrap_or(0);
-        let title = match pick {
-            ModelPick::Session => "Switch model",
-            ModelPick::Backup => "Backup model, for every session",
-            ModelPick::Advisor => "Advisor model, for every session",
-        }
-        .to_string();
+        let selected = options
+            .iter()
+            .position(|(_, _, c)| matches!(c, PickerChoice::Model(a) | PickerChoice::BackupModel(a) | PickerChoice::Advisor(a) if *a == chosen))
+            .unwrap_or(0);
+        let title = match &pick {
+            ModelPick::Session => "Switch model".to_string(),
+            ModelPick::Backup => "Backup model, for every session".to_string(),
+            ModelPick::Advisor => "Advisor model, for every session".to_string(),
+        };
         self.picker = Some(Picker::new(title, options, selected));
     }
 
     pub(in crate::tui) fn open_mcp_picker(&mut self, mcp: &Mcp, selected: Option<&str>) {
         if mcp.is_empty() {
-            return self.notice("No MCP servers are configured: add them to ~/.killi/mcp.json or the project's .mcp.json.");
+            return self.notice(&format!(
+                "No MCP servers are configured: add them to {}/mcp.json or the project's .mcp.json.",
+                crate::config::place::display(&crate::config::killi_home())
+            ));
         }
         let servers = mcp.list();
         let at = servers
@@ -287,22 +296,14 @@ impl App {
     }
 
     pub(in crate::tui) fn open_effort_picker(&mut self, config: &Config) {
-        let options: Vec<_> = config
-            .efforts(&self.status.model_alias)
-            .into_iter()
-            .map(|effort| {
-                let current = if effort == self.status.thinking {
-                    "current"
-                } else {
-                    ""
-                };
-                (
-                    effort.clone(),
-                    current.to_string(),
-                    PickerChoice::Effort(effort),
-                )
-            })
-            .collect();
+        let options: Vec<_> = super::super::format::effort_notes(
+            config,
+            &self.status.model_alias,
+            &self.status.thinking,
+        )
+        .into_iter()
+        .map(|(effort, note)| (effort.clone(), note, PickerChoice::Effort(effort)))
+        .collect();
         let selected = options
             .iter()
             .position(

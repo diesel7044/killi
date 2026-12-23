@@ -38,6 +38,13 @@ async fn slow_stub(replies: Vec<String>, delay: Duration) -> String {
 }
 
 fn agent_call(id: &str, args: Value) -> (String, ToolCall) {
+    let mut args = args;
+    if args.get("type").is_none() {
+        args["type"] = json!("code");
+    }
+    if args.get("private_data").is_none() {
+        args["private_data"] = json!(false);
+    }
     (
         id.to_string(),
         ToolCall {
@@ -103,6 +110,7 @@ async fn a_message_moves_a_running_subagent_to_the_background_and_its_report_com
     agent
         .push(json!({"role": "system", "content": "sys"}))
         .unwrap();
+    allow_delegation(&mut agent);
     let calls = vec![agent_call(
         "a",
         json!({"prompt": "find the bug", "description": "hunt"}),
@@ -154,6 +162,7 @@ async fn without_a_terminal_a_subagent_stays_in_the_foreground() {
         .push(json!({"role": "system", "content": "sys"}))
         .unwrap();
     controls.mode.set(crate::mode::Mode::Orchestrate);
+    allow_delegation(&mut agent);
     let calls = vec![agent_call(
         "a",
         json!({"prompt": "go", "description": "kid"}),
@@ -175,6 +184,7 @@ async fn orchestrate_starts_a_forked_subagent_in_the_background_at_once() {
         .push(json!({"role": "user", "content": "the parent's own request"}))
         .unwrap();
     agent.current_reply = agent.messages.len();
+    allow_delegation(&mut agent);
     let calls = vec![agent_call(
         "a",
         json!({"prompt": "go", "description": "kid"}),
@@ -209,6 +219,7 @@ async fn a_stopped_background_subagent_brings_no_report() {
     agent
         .push(json!({"role": "system", "content": "sys"}))
         .unwrap();
+    allow_delegation(&mut agent);
     let calls = vec![agent_call(
         "a",
         json!({"prompt": "go", "description": "kid", "fork": false}),
@@ -238,6 +249,7 @@ async fn agent_message_reaches_a_background_subagent_and_the_tree_is_guarded() {
     agent
         .push(json!({"role": "system", "content": "sys"}))
         .unwrap();
+    allow_delegation(&mut agent);
     let calls = vec![agent_call(
         "a",
         json!({"prompt": "go", "description": "kid", "fork": false}),
@@ -313,6 +325,7 @@ async fn a_wake_turn_reads_the_report_before_its_prompt_and_is_no_user_prompt() 
     agent
         .push(json!({"role": "system", "content": "sys"}))
         .unwrap();
+    allow_delegation(&mut agent);
     let calls = vec![agent_call(
         "a",
         json!({"prompt": "go", "description": "kid", "fork": false}),
@@ -408,6 +421,7 @@ async fn a_resumed_session_continues_its_paused_subagents_from_their_logs() {
         Settings::default(),
         controls.clone(),
         Rc::new(|_| {}),
+        Rc::default(),
     )
     .unwrap();
     assert_eq!(agent.resume_background(), 2);
@@ -444,13 +458,14 @@ async fn a_message_moves_a_running_swarm_to_the_background_as_one_task() {
     let mut agent = idle_agent("bg-swarm", controls.clone(), Rc::new(|_| {}));
     agent.swarm_parallel.set(1);
     Rc::get_mut(&mut agent.client).unwrap().model.base_url = url;
+    allow_delegation(&mut agent);
     agent
         .push(json!({"role": "system", "content": "sys"}))
         .unwrap();
     let calls = vec![tool_call(
         "s",
         "agent_swarm",
-        json!({"description": "pair", "prompt_template": "do {{item}}", "items": ["a", "b"]}),
+        json!({"description": "pair", "prompt_template": "do {{item}}", "items": ["a", "b"], "type": "code", "private_data": false}),
     )];
     let steer = controls.steer.clone();
     let (ran, ()) = tokio::join!(agent.execute_calls(calls, false), async {
@@ -533,13 +548,14 @@ async fn a_stopped_swarm_says_what_its_finished_members_reported() {
     controls.mode.set(crate::mode::Mode::Orchestrate);
     let mut agent = idle_agent("bg-swarm-stop", controls.clone(), Rc::new(|_| {}));
     Rc::get_mut(&mut agent.client).unwrap().model.base_url = url;
+    allow_delegation(&mut agent);
     agent
         .push(json!({"role": "system", "content": "sys"}))
         .unwrap();
     let calls = vec![tool_call(
         "s",
         "agent_swarm",
-        json!({"description": "pair", "prompt_template": "do {{item}}", "items": ["a", "b"]}),
+        json!({"description": "pair", "prompt_template": "do {{item}}", "items": ["a", "b"], "type": "code", "private_data": false}),
     )];
     agent.execute_calls(calls, false).await.unwrap();
     assert!(last_tool(&agent).contains("Running in the background as task 1"));
@@ -585,6 +601,7 @@ async fn what_a_stopped_subagent_used_still_counts() {
     agent
         .push(json!({"role": "system", "content": "sys"}))
         .unwrap();
+    allow_delegation(&mut agent);
     let calls = vec![agent_call(
         "a",
         json!({"prompt": "go", "description": "kid", "fork": false}),
@@ -617,6 +634,7 @@ async fn a_task_stopped_in_the_middle_of_its_step_still_leaves_its_counts() {
     agent
         .push(json!({"role": "system", "content": "sys"}))
         .unwrap();
+    allow_delegation(&mut agent);
     let calls = vec![agent_call(
         "a",
         json!({"prompt": "go", "description": "kid", "fork": false}),
@@ -672,6 +690,7 @@ async fn a_foreground_subagent_cut_off_by_an_interruption_leaves_its_counts() {
     agent
         .push(json!({"role": "system", "content": "sys"}))
         .unwrap();
+    allow_delegation(&mut agent);
     let calls = vec![agent_call(
         "a",
         json!({"prompt": "go", "description": "kid", "fork": false}),
@@ -764,6 +783,7 @@ async fn a_resumed_subagent_that_compacted_and_reported_is_not_sent_its_task_aga
         Settings::default(),
         controls.clone(),
         Rc::new(|_| {}),
+        Rc::default(),
     )
     .unwrap();
     assert_eq!(agent.resume_background(), 1);
@@ -821,6 +841,7 @@ async fn a_subagent_paused_mid_call_answers_the_call_and_goes_on() {
         Settings::default(),
         controls.clone(),
         Rc::new(|_| {}),
+        Rc::default(),
     )
     .unwrap();
     assert_eq!(agent.resume_background(), 1);
@@ -850,7 +871,7 @@ async fn a_reply_announcing_background_work_ends_the_turn() {
         tool_reply(
             "a",
             "agent",
-            json!({"prompt": "go", "description": "kid", "fork": false}),
+            json!({"prompt": "go", "description": "kid", "fork": false, "type": "code", "private_data": false}),
         ),
         sse(
             "Started the review in the background; next I'll report what it finds.",
@@ -862,6 +883,7 @@ async fn a_reply_announcing_background_work_ends_the_turn() {
     controls.mode.set(crate::mode::Mode::Orchestrate);
     let mut agent = idle_agent("bg-announce", controls.clone(), Rc::new(|_| {}));
     Rc::get_mut(&mut agent.client).unwrap().model.base_url = url;
+    allow_delegation(&mut agent);
     agent
         .push(json!({"role": "system", "content": "sys"}))
         .unwrap();
@@ -1186,6 +1208,7 @@ async fn a_resume_numbers_past_every_task_the_log_named() {
         Settings::default(),
         controls,
         Rc::new(|_| {}),
+        Rc::default(),
     )
     .unwrap();
 
@@ -1206,12 +1229,15 @@ async fn a_subagent_past_its_time_limit_is_stopped_and_reported_as_timed_out() {
         .push(json!({"role": "system", "content": "sys"}))
         .unwrap();
     let agent = parent
-        .subagent("child", None, false, &Default::default())
+        .subagent("child", None, false, &Default::default(), None)
         .unwrap();
     let job = Ok(Child {
         agent,
         sent: "review it".into(),
         route: Default::default(),
+        candidates: Vec::new(),
+        private_data: false,
+        key: 0,
     });
     let started = Instant::now();
     let done = tag(0, job, parent.ctx.clone()).await;
@@ -1235,12 +1261,15 @@ async fn a_zero_time_limit_lets_a_subagent_run_to_its_report() {
         .push(json!({"role": "system", "content": "sys"}))
         .unwrap();
     let agent = parent
-        .subagent("child", None, false, &Default::default())
+        .subagent("child", None, false, &Default::default(), None)
         .unwrap();
     let job = Ok(Child {
         agent,
         sent: "review it".into(),
         route: Default::default(),
+        candidates: Vec::new(),
+        private_data: false,
+        key: 0,
     });
     let done = tag(0, job, parent.ctx.clone()).await;
     assert!(!done.output.is_error, "{}", done.output.text);
@@ -1255,7 +1284,7 @@ async fn a_subagents_log_says_its_effort() {
         .push(json!({"role": "system", "content": "sys"}))
         .unwrap();
     let child = parent
-        .subagent("child", None, false, &Default::default())
+        .subagent("child", None, false, &Default::default(), None)
         .unwrap();
     let log = std::fs::read_to_string(&child.session.log_path).unwrap();
     let first: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();

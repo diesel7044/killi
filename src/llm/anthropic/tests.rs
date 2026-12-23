@@ -235,20 +235,10 @@ fn max_tokens_is_capped_by_remaining_context() {
     let model = ResolvedModel {
         alias: "m".into(),
         model: "compatible".into(),
-        display_name: None,
         protocol: crate::config::Protocol::Anthropic,
-        base_url: String::new(),
-        api_key: String::new(),
-        headers: Default::default(),
-        tool_names: Default::default(),
-        session_header: None,
-        ca_file: None,
         max_output: Some(4_000),
         context_window: Some(2_000),
-        capabilities: Default::default(),
-        thinking: Thinking::Off,
-        cache_control: false,
-        plan: None,
+        ..ResolvedModel::unconfigured()
     };
     let messages = vec![json!({"role": "user", "content": "hello"})];
     let expected = super::cap_output(&model, &messages, &[], 4_000);
@@ -342,20 +332,10 @@ fn mapped_tool_names_go_out_and_come_back() {
     let model = ResolvedModel {
         alias: "m".into(),
         model: "claude-haiku-5-5".into(),
-        display_name: None,
         protocol: crate::config::Protocol::Anthropic,
         base_url: "http://localhost".into(),
-        api_key: String::new(),
-        headers: Default::default(),
         tool_names: BTreeMap::from([("web_search".to_string(), "search_web".to_string())]),
-        session_header: None,
-        ca_file: None,
-        max_output: None,
-        context_window: None,
-        capabilities: Default::default(),
-        thinking: Thinking::Off,
-        cache_control: false,
-        plan: None,
+        ..ResolvedModel::unconfigured()
     };
     let messages = vec![
         json!({"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "web_search", "arguments": "{\"q\":\"x\"}"}}]}),
@@ -475,20 +455,9 @@ fn thinking_off_body(model: &str) -> Value {
     let model = ResolvedModel {
         alias: "m".into(),
         model: model.into(),
-        display_name: None,
         protocol: crate::config::Protocol::Anthropic,
         base_url: "http://localhost".into(),
-        api_key: String::new(),
-        headers: Default::default(),
-        tool_names: Default::default(),
-        session_header: None,
-        ca_file: None,
-        max_output: None,
-        context_window: None,
-        capabilities: Default::default(),
-        thinking: Thinking::Off,
-        cache_control: false,
-        plan: None,
+        ..ResolvedModel::unconfigured()
     };
     let messages = vec![json!({"role": "user", "content": "hi"})];
     let prepared = prepare(&model, &messages, &[], &HashSet::new()).unwrap();
@@ -705,20 +674,11 @@ fn the_prepared_body_is_the_same_every_time() {
     let model = ResolvedModel {
         alias: "m".into(),
         model: "gpt-test".into(),
-        display_name: None,
         protocol: crate::config::Protocol::Anthropic,
         base_url: "http://localhost".into(),
         api_key: "k".into(),
-        headers: Default::default(),
         tool_names: BTreeMap::from([("bash".to_string(), "run_command".to_string())]),
-        session_header: None,
-        ca_file: None,
-        max_output: None,
-        context_window: None,
-        capabilities: Default::default(),
-        thinking: Thinking::Off,
-        cache_control: false,
-        plan: None,
+        ..ResolvedModel::unconfigured()
     };
     let messages = vec![
         json!({"role": "system", "content": "rules"}),

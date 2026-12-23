@@ -1,6 +1,7 @@
 use crate::config::{
-    DEFAULT_COMPACT_AT, DEFAULT_MAX_STEPS, DEFAULT_NOTIFY_AFTER_SECONDS, DEFAULT_RECAP,
-    DEFAULT_SUBAGENT_TIMEOUT_MINUTES, DEFAULT_SWARM_PARALLEL,
+    DEFAULT_COMPACT_AT, DEFAULT_MAX_STEPS, DEFAULT_NOTIFY_AFTER_SECONDS,
+    DEFAULT_PERSISTENT_MINUTES, DEFAULT_RECAP, DEFAULT_SUBAGENT_TIMEOUT_MINUTES,
+    DEFAULT_SWARM_PARALLEL,
 };
 
 #[test]
@@ -8,6 +9,7 @@ fn the_defaults_are_the_documented_numbers() {
     assert_eq!(DEFAULT_MAX_STEPS, 200);
     assert_eq!(DEFAULT_SWARM_PARALLEL, 8);
     assert_eq!(DEFAULT_SUBAGENT_TIMEOUT_MINUTES, 30);
+    assert_eq!(DEFAULT_PERSISTENT_MINUTES, 60);
     assert_eq!(DEFAULT_NOTIFY_AFTER_SECONDS, 10);
     assert_eq!(DEFAULT_COMPACT_AT, 256_000);
     const { assert!(DEFAULT_RECAP) };
@@ -27,6 +29,12 @@ fn the_config_template_quotes_the_defaults() {
         "{template}"
     );
     assert!(
+        template.contains(&format!(
+            "persistent_minutes = {DEFAULT_PERSISTENT_MINUTES} "
+        )),
+        "{template}"
+    );
+    assert!(
         template.contains(&format!("# max_steps = {DEFAULT_MAX_STEPS} ")),
         "{template}"
     );
@@ -42,10 +50,14 @@ fn a_config_without_the_settings_takes_the_defaults() {
         template.agent.subagent_timeout,
         Some(DEFAULT_SUBAGENT_TIMEOUT_MINUTES)
     );
+    assert_eq!(
+        template.agent.persistent_minutes,
+        Some(DEFAULT_PERSISTENT_MINUTES)
+    );
 }
 
 #[test]
-fn the_template_renders_the_old_text() {
+fn the_template_renders_the_expected_text() {
     let expected = include_str!("old_template.txt");
     assert_eq!(super::super::template(), expected);
 }

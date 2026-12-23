@@ -202,7 +202,7 @@ impl Agent {
         match (&task.state, &task.report) {
             (BgState::Done, Some((text, is_error))) => {
                 let text = neutralize_reminder_tags(text).into_owned();
-                let text = if text.len() > MAX_RESULT_BYTES {
+                let text = if text.len() > self.result_cap() {
                     self.shorten(&text)
                 } else {
                     text

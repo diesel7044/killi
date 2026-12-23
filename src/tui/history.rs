@@ -4,6 +4,7 @@ use std::rc::Rc;
 use super::fit;
 use super::text::{hanging_indent, wrap, wrap_words};
 
+#[cfg(test)]
 const KEPT: usize = 20_000;
 const DROPPED_AT_ONCE: usize = 2_000;
 
@@ -69,6 +70,7 @@ pub struct History {
 
     back: usize,
 
+    kept: usize,
     banner: Option<(usize, usize)>,
 }
 
@@ -76,7 +78,16 @@ impl History {
     pub fn new(width: usize) -> Self {
         Self {
             width,
+            kept: crate::limits::count(crate::limits::get().fullscreen_entries),
             ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_kept(width: usize, kept: usize) -> Self {
+        Self {
+            kept,
+            ..Self::new(width)
         }
     }
 
@@ -86,11 +97,12 @@ impl History {
         if self.back > 0 {
             self.back += self.rows.len() - before;
         }
-        if self.entries.len() >= KEPT + DROPPED_AT_ONCE {
-            self.entries.drain(..DROPPED_AT_ONCE);
-            self.banner = self.banner.and_then(|(start, len)| {
-                start.checked_sub(DROPPED_AT_ONCE).map(|start| (start, len))
-            });
+        let dropped = DROPPED_AT_ONCE.min(self.kept / 10).max(1);
+        if self.entries.len() >= self.kept.saturating_add(dropped) {
+            self.entries.drain(..dropped);
+            self.banner = self
+                .banner
+                .and_then(|(start, len)| start.checked_sub(dropped).map(|start| (start, len)));
             self.layout();
         }
     }
@@ -325,7 +337,10 @@ mod tests {
 
     #[test]
     fn only_the_newest_entries_are_kept() {
-        let history = history(80, rows(0, KEPT + DROPPED_AT_ONCE));
+        let mut history = History::with_kept(80, KEPT);
+        rows(0, KEPT + DROPPED_AT_ONCE)
+            .into_iter()
+            .for_each(|entry| history.push(entry));
         assert_eq!(history.rows().len(), KEPT);
         assert_eq!(history.rows()[0], format!("row {DROPPED_AT_ONCE}"));
     }
@@ -348,7 +363,7 @@ mod tests {
 
     #[test]
     fn a_banner_pushed_out_of_the_kept_entries_is_forgotten() {
-        let mut history = History::new(80);
+        let mut history = History::with_kept(80, KEPT);
         history.banner_starts();
         rows(0, 2).into_iter().for_each(|entry| history.push(entry));
         history.banner_ends();

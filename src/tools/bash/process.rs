@@ -1,13 +1,63 @@
 use super::*;
+use crate::tools::tmp_folder;
 
-use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::watch;
+
+use std::collections::BTreeMap;
+pub(crate) fn bash() -> &'static Path {
+    static BASH: OnceLock<PathBuf> = OnceLock::new();
+    BASH.get_or_init(|| {
+        let path = std::env::var_os("PATH");
+        find(Path::new("/bin/bash"), "bash", path.as_deref(), executable)
+    })
+}
+
+pub(crate) fn sh() -> &'static Path {
+    static SH: OnceLock<PathBuf> = OnceLock::new();
+    SH.get_or_init(|| {
+        let path = std::env::var_os("PATH");
+        find(Path::new("/bin/sh"), "sh", path.as_deref(), executable)
+    })
+}
+
+fn executable(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .metadata()
+            .is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
+}
+
+fn find(
+    fixed: &Path,
+    name: &str,
+    path_var: Option<&OsStr>,
+    exists: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    if exists(fixed) {
+        return fixed.to_path_buf();
+    }
+    let Some(path_var) = path_var.filter(|var| !var.is_empty()) else {
+        return fixed.to_path_buf();
+    };
+    for dir in std::env::split_paths(path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(name);
+        if exists(&candidate) {
+            return candidate;
+        }
+    }
+    fixed.to_path_buf()
+}
 
 pub(super) struct Process {
     pub(super) pgid: u32,
@@ -27,23 +77,25 @@ pub(super) struct Captured {
 
 impl Captured {
     pub(super) fn append(&mut self, chunk: &[u8]) {
-        let head = HEAD_CAPTURE
-            .saturating_sub(self.head.len())
-            .min(chunk.len());
+        self.append_with(chunk, crate::tools::max_bytes(), max_capture());
+    }
+
+    pub(super) fn append_with(&mut self, chunk: &[u8], head_cap: usize, capture_cap: usize) {
+        let head = head_cap.saturating_sub(self.head.len()).min(chunk.len());
         self.head.extend_from_slice(&chunk[..head]);
         self.bytes.extend_from_slice(chunk);
         self.last = Some(Instant::now());
-        if self.bytes.len() > MAX_CAPTURE {
-            self.trim(MAX_CAPTURE / 4 * 3);
+        if self.bytes.len() > capture_cap {
+            self.trim(capture_cap / 4 * 3);
         }
     }
 
     pub(super) fn trim(&mut self, keep: usize) {
         if let Some(excess) = self.bytes.len().checked_sub(keep).filter(|&n| n > 0) {
             self.bytes.drain(..excess);
-            self.dropped += excess;
+            self.dropped = self.dropped.saturating_add(excess);
         }
-        if self.bytes.capacity() > 2 * self.bytes.len().max(keep) {
+        if self.bytes.capacity() > self.bytes.len().max(keep).saturating_mul(2) {
             self.bytes.shrink_to_fit();
         }
     }
@@ -244,21 +296,27 @@ impl Process {
         } else {
             Vec::new()
         };
-        let spawned = Command::new("/bin/bash")
-            .envs(git)
-            .arg("-c")
-            .arg(script)
-            .current_dir(dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .env("NO_COLOR", "1")
-            .env("TERM", "dumb")
-            .env("PAGER", "cat")
-            .env("GIT_PAGER", "cat")
-            .env(crate::live::PID_VAR, std::process::id().to_string())
-            .own_session()
-            .spawn();
+        let spawned = {
+            let mut command = Command::new(bash());
+            command
+                .envs(git)
+                .arg("-c")
+                .arg(script)
+                .current_dir(dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .env("NO_COLOR", "1")
+                .env("TERM", "dumb")
+                .env("PAGER", "cat")
+                .env("GIT_PAGER", "cat")
+                .env(crate::live::PID_VAR, std::process::id().to_string())
+                .own_session();
+            if let Some(tmp) = tmp_folder::prepare(dir) {
+                command.env("TMPDIR", tmp);
+            }
+            command.spawn()
+        };
         let mut child = match spawned {
             Ok(child) => child,
             Err(error) => {
@@ -350,12 +408,20 @@ impl Drop for Process {
     }
 }
 
+fn far_deadline(limit: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(limit)
+        .or_else(|| now.checked_add(Duration::from_secs(86400 * 365 * 30)))
+        .or_else(|| now.checked_add(Duration::from_secs(86400 * 365)))
+        .unwrap_or(now)
+}
+
 pub(super) async fn wait_for_group(
     pgid: u32,
     mut exit: watch::Receiver<Option<Exit>>,
     limit: Duration,
 ) {
-    let deadline = Instant::now() + limit;
+    let deadline = far_deadline(limit);
     let _ = tokio::time::timeout(limit, exit.wait_for(Option::is_some)).await;
     while exit.borrow().is_some() && group_running(pgid, true) && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -364,7 +430,56 @@ pub(super) async fn wait_for_group(
 
 #[cfg(test)]
 mod tests {
-    use super::read_only_git_env;
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    use super::{find, read_only_git_env};
+
+    #[test]
+    fn find_uses_the_fixed_path_when_it_exists() {
+        let path = find(
+            Path::new("/bin/bash"),
+            "bash",
+            Some(OsStr::new("/a:/b")),
+            |path| path == Path::new("/bin/bash"),
+        );
+        assert_eq!(path, Path::new("/bin/bash"));
+    }
+
+    #[test]
+    fn find_uses_the_first_path_entry_that_has_the_program() {
+        let path = find(
+            Path::new("/bin/bash"),
+            "bash",
+            Some(OsStr::new("/a:/b")),
+            |path| path == Path::new("/b/bash"),
+        );
+        assert_eq!(path, Path::new("/b/bash"));
+    }
+
+    #[test]
+    fn find_falls_back_to_the_fixed_path_when_nothing_is_found() {
+        let path = find(
+            Path::new("/bin/bash"),
+            "bash",
+            Some(OsStr::new("/a:/b")),
+            |_| false,
+        );
+        assert_eq!(path, Path::new("/bin/bash"));
+    }
+
+    #[test]
+    fn find_falls_back_to_the_fixed_path_for_empty_or_missing_path() {
+        let exists = |path: &Path| path != Path::new("/bin/bash");
+        assert_eq!(
+            find(Path::new("/bin/bash"), "bash", Some(OsStr::new("")), exists),
+            Path::new("/bin/bash")
+        );
+        assert_eq!(
+            find(Path::new("/bin/bash"), "bash", None, exists),
+            Path::new("/bin/bash")
+        );
+    }
 
     #[test]
     fn read_only_git_config_follows_the_entries_already_set() {

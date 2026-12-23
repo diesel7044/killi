@@ -24,7 +24,7 @@ impl Agent {
             Rc::make_mut(&mut messages).push(message);
         }
         let reply = self
-            .complete_with_fallback(&messages, true, &mut unsettled)
+            .complete_with_fallback(&messages, None, &mut unsettled)
             .await;
         drop(messages);
 
@@ -54,16 +54,36 @@ impl Agent {
     pub(super) async fn complete_with_fallback(
         &mut self,
         request: &[Value],
-        stream_text: bool,
+        summary: Option<u64>,
         unsettled: &mut Unsettled,
     ) -> Result<Reply> {
+        let stream_text = summary.is_none();
+        let asked = |client: &Rc<Client>| match summary {
+            Some(tokens) => Rc::new(super::compact::summary_client(client, tokens)),
+            None => client.clone(),
+        };
         let sink = self.sink.clone();
         let logged = unsettled.retries.clone();
         let seen = unsettled.first_token.clone();
         let started = Cell::new(unsettled.started);
 
         let shown = Cell::new(false);
+        let done_filter = (self.depth == 0 && self.goal().is_some_and(|goal| goal.running()))
+            .then(|| RefCell::new(super::persistent::DoneFilter::new()));
+        let brake = RefCell::new(super::persistent::ThinkingBrake::default());
+        let brake_signal = self.controls.end_thinking.clone();
+        let flush_held = || {
+            if let Some(filter) = &done_filter {
+                let rest = filter.borrow_mut().finish();
+                if stream_text && !rest.is_empty() {
+                    sink(Event::Text(rest));
+                }
+            }
+        };
         let discard = |reason: &str| {
+            if let Some(filter) = &done_filter {
+                filter.borrow_mut().reset();
+            }
             if shown.replace(false) {
                 sink(Event::Discard {
                     reason: reason.to_string(),
@@ -71,13 +91,19 @@ impl Agent {
             }
         };
         let mut on_delta = |delta: Delta| {
-            if !matches!(delta, Delta::Retry { .. }) && seen.get().is_none() {
+            if !matches!(delta, Delta::Retry { .. } | Delta::Notice(_)) && seen.get().is_none() {
                 seen.set(Some(started.get().elapsed()));
             }
             match delta {
                 Delta::Text(text) if stream_text => {
-                    shown.set(true);
-                    sink(Event::Text(text.to_string()))
+                    let text = match &done_filter {
+                        Some(filter) => filter.borrow_mut().feed(text),
+                        None => text.to_string(),
+                    };
+                    if !text.is_empty() {
+                        shown.set(true);
+                        sink(Event::Text(text))
+                    }
                 }
                 Delta::Reasoning(text) if stream_text => {
                     shown.set(true);
@@ -88,12 +114,19 @@ impl Agent {
                     sink(Event::ToolDelta(text.len()))
                 }
                 Delta::Text(_) | Delta::Reasoning(_) | Delta::Tool(_) => {}
+                Delta::Notice(text) => {
+                    discard("the provider's key was switched");
+                    sink(Event::Notice(text));
+                }
                 Delta::Retry {
                     attempt,
                     wait,
                     reason,
                 } => {
                     shown.set(false);
+                    if let Some(filter) = &done_filter {
+                        filter.borrow_mut().reset();
+                    }
                     logged.borrow_mut().push(json!({
                         "type": "retry",
                         "attempt": attempt,
@@ -109,12 +142,24 @@ impl Agent {
             }
         };
         self.admit_request()?;
-        let error = match self
-            .client
-            .complete(request, &self.tools, &self.cache_key, &mut on_delta)
-            .await
+        let client = asked(&self.client);
+        let error = match complete_with_brake(
+            &client,
+            request,
+            &self.tools,
+            &self.cache_key,
+            &brake_signal,
+            &brake,
+            &sink,
+            &mut on_delta,
+        )
+        .await
         {
-            Ok(reply) => return Ok(reply),
+            Ok(reply) => {
+                flush_held();
+                crate::config::learned::raise_fit_for(&client.model, reply.usage.prompt);
+                return Ok(reply);
+            }
             Err(error) => error,
         };
         let Some((reason, backup)) =
@@ -147,12 +192,24 @@ impl Agent {
             discard("the shared turn budget is exhausted");
             return Err(error.into());
         }
-        let reply = self
-            .client
-            .complete(request, &self.tools, &self.cache_key, &mut on_delta)
-            .await;
-        if reply.is_err() {
-            discard("the attempt failed");
+        let client = asked(&self.client);
+        let reply = complete_with_brake(
+            &client,
+            request,
+            &self.tools,
+            &self.cache_key,
+            &brake_signal,
+            &brake,
+            &sink,
+            &mut on_delta,
+        )
+        .await;
+        match &reply {
+            Ok(reply) => {
+                flush_held();
+                crate::config::learned::raise_fit_for(&client.model, reply.usage.prompt);
+            }
+            Err(_) => discard("the attempt failed"),
         }
         reply
     }
@@ -180,6 +237,7 @@ impl Agent {
             "type": "compaction",
             "cause": {"media_rejected": format!("{error:#}"), "stripped": stripped},
             "messages": messages,
+            "message_numbers": self.message_numbers,
         }))?;
         self.pending_prompt = None;
         self.messages = Rc::new(messages);
@@ -193,6 +251,65 @@ impl Agent {
             },
         )));
         Ok(())
+    }
+
+    pub(super) fn note_does_not_fit(&mut self, error: &anyhow::Error) -> Option<WindowRestore> {
+        let text = match error.downcast_ref::<ProviderError>() {
+            Some(provider) => provider.message.clone(),
+            None => format!("{error:#}"),
+        };
+        let fit = crate::config::learned::parse_fit(&text)?;
+        let fits = fit.fits?;
+        let alias = self.client.model.alias.clone();
+        if !fit.memory_fit {
+            self.note_overflow_window(error);
+            crate::config::learned::remember(&alias, fits);
+            let learned = crate::config::learned::lookup(&alias).unwrap_or(fits);
+            let applied = self
+                .client
+                .model
+                .context_window
+                .map_or(learned, |window| window.min(learned));
+            Rc::make_mut(&mut self.client).model.context_window = Some(applied);
+            crate::limits::set_context_window(Some(applied));
+            if self.client.model.room.is_some() {
+                let thinking = self.thinking().clone();
+                Rc::make_mut(&mut self.client).model.set_thinking(thinking);
+            }
+            return None;
+        }
+        crate::config::learned::remember_fit(
+            &alias,
+            crate::config::learned::key_for(&self.client.model),
+            fits,
+        );
+        (self.sink)(Event::Notice(format!(
+            "The model's memory held only {fits} tokens; compacting and going on."
+        )));
+        let restore = WindowRestore {
+            alias: alias.clone(),
+            window: self.client.model.context_window,
+            room: self.client.model.room,
+            thinking_tokens: self.client.model.thinking_tokens,
+        };
+        let learned = crate::config::learned::fit_for(&self.client.model).unwrap_or(fits);
+        let applied = self
+            .client
+            .model
+            .context_window
+            .map_or(learned, |window| window.min(learned));
+        {
+            let model = &mut Rc::make_mut(&mut self.client).model;
+            model.context_window = Some(applied);
+            if let Some(room) = &mut model.room {
+                room.window = applied;
+            }
+        }
+        if self.client.model.room.is_some() {
+            let thinking = self.thinking().clone();
+            Rc::make_mut(&mut self.client).model.set_thinking(thinking);
+        }
+        Some(restore)
     }
 
     pub(super) fn note_hidden_reasoning(&mut self, reply: &Reply) -> Result<()> {
@@ -355,6 +472,55 @@ pub(super) fn provider_limit(error: &anyhow::Error) -> Option<ErrorKind> {
     })
 }
 
+pub(super) fn rest_after_failure(error: &anyhow::Error) -> u64 {
+    if provider_limit(error) != Some(ErrorKind::Quota) {
+        return 60;
+    }
+    error
+        .downcast_ref::<ProviderError>()
+        .and_then(|provider| provider.wait)
+        .map(|wait| wait.as_secs())
+        .filter(|secs| *secs > 0)
+        .unwrap_or(3600)
+}
+
+const LONGEST_MODEL_REST: u64 = 6 * 3600;
+
+pub(super) fn provider_fallback(error: &anyhow::Error) -> Option<u64> {
+    if is_overflow(error) {
+        return None;
+    }
+    let provider = error.downcast_ref::<ProviderError>()?;
+    if matches!(
+        provider.kind,
+        ErrorKind::Overflow | ErrorKind::Media | ErrorKind::Refused | ErrorKind::Invalid
+    ) {
+        return None;
+    }
+    let lower = format!("{error:#}").to_ascii_lowercase();
+    if [
+        "refusal",
+        "content_filter",
+        "content_policy",
+        "content policy",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
+    {
+        return None;
+    }
+    let rest = match provider.kind {
+        ErrorKind::Quota => rest_after_failure(error),
+        ErrorKind::Auth => provider
+            .wait
+            .map(|wait| wait.as_secs())
+            .filter(|secs| *secs > 0)
+            .unwrap_or(3600),
+        _ => 60,
+    };
+    Some(rest.min(LONGEST_MODEL_REST))
+}
+
 pub(super) fn is_overflow(error: &anyhow::Error) -> bool {
     if let Some(provider) = error.downcast_ref::<ProviderError>() {
         return provider.kind == ErrorKind::Overflow;
@@ -436,5 +602,64 @@ impl Drop for Unsettled {
             entry["during"] = during.into();
         }
         let _ = log.record(&entry);
+    }
+}
+
+pub(super) struct WindowRestore {
+    alias: String,
+    window: Option<u64>,
+    room: Option<crate::config::Room>,
+    thinking_tokens: Option<u64>,
+}
+
+impl WindowRestore {
+    pub(super) fn restore(self, agent: &mut Agent) {
+        if agent.client.model.alias != self.alias {
+            return;
+        }
+        let model = &mut Rc::make_mut(&mut agent.client).model;
+        model.context_window = self.window;
+        model.room = self.room;
+        model.thinking_tokens = self.thinking_tokens;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn complete_with_brake(
+    client: &Client,
+    request: &[Value],
+    tools: &[Value],
+    cache_key: &str,
+    brake_signal: &tokio::sync::Notify,
+    brake: &RefCell<super::persistent::ThinkingBrake>,
+    sink: &Sink,
+    mut on_delta: impl FnMut(Delta),
+) -> Result<Reply> {
+    let brake_client = client.can_end_thinking().then(|| client.clone());
+    let mut braked = |delta: Delta<'_>| {
+        let mut tripped = false;
+        if let Delta::Reasoning(text) = &delta
+            && brake_client.is_some()
+        {
+            tripped = brake.borrow_mut().feed(text);
+        }
+        on_delta(delta);
+        if tripped {
+            brake_signal.notify_one();
+            sink(Event::Notice(super::persistent::CIRCLES.into()));
+        }
+    };
+    let mut completion = std::pin::pin!(client.complete(request, tools, cache_key, &mut braked));
+    let stop_thinking = async {
+        let Some(client) = brake_client.as_ref() else {
+            return std::future::pending::<Result<Reply>>().await;
+        };
+        brake_signal.notified().await;
+        let _ = client.end_thinking().await;
+        std::future::pending::<Result<Reply>>().await
+    };
+    tokio::select! {
+        result = &mut completion => result,
+        result = stop_thinking => result,
     }
 }

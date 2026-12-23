@@ -1,7 +1,7 @@
 use super::*;
 
-pub async fn run(config: Config, start: Start) -> Result<ExitCode> {
-    let cwd = std::env::current_dir()?;
+pub async fn run(config: Config, start: Start, until_done: Option<u32>) -> Result<ExitCode> {
+    let mut cwd = std::env::current_dir()?;
     let (tx, mut rx) = mpsc::unbounded_channel::<Event>();
     let sink: Sink = Rc::new(move |event| {
         let _ = tx.send(event);
@@ -10,7 +10,7 @@ pub async fn run(config: Config, start: Start) -> Result<ExitCode> {
         interactive: true,
         ..Controls::default()
     };
-    controls.swarm.set(config.agent.swarm_on());
+    controls.plan.set(config.agent.plan_mode_on());
     controls.verbosity.set(config.agent.verbosity());
     controls.mode.set(config.agent.mode());
     let (live, peers) = match config
@@ -62,8 +62,14 @@ pub async fn run(config: Config, start: Start) -> Result<ExitCode> {
         None => session.start(controls.clone(), sink.clone())?,
     };
     agent.session.mark_open();
+    if let Some(minutes) = until_done {
+        agent.set_until_done(&minutes.to_string())?;
+    }
     let mut snapshots = Snapshots::new(&cwd);
     let mut app = App::new(&agent, controls.clone(), &cwd, session.skills().clone());
+    if let Some(from) = &start.from {
+        app.opened_from = from.clone();
+    }
     app.live = live;
     app.peers = peers;
     app.bg_rx = Some(bg_rx);
@@ -152,7 +158,24 @@ pub async fn run(config: Config, start: Start) -> Result<ExitCode> {
         };
 
         flush_recap(&mut app, &mut agent);
-
+        if let Some(note) = app.take_route_note() {
+            agent.note_for_next_prompt(note);
+        }
+        if std::mem::take(&mut app.settings_reload) {
+            match session.reload_config_only() {
+                Ok(()) => {
+                    if let Ok(client) = session
+                        .config()
+                        .resolve(Some(agent.model_alias()))
+                        .and_then(Client::new)
+                    {
+                        let _ = agent.switch_model(client);
+                    }
+                    app.show_model(&agent, session.config());
+                }
+                Err(e) => app.error_from("/settings", &e),
+            }
+        }
         let setup_dropped = app.pair_setup.as_ref().is_some_and(|setup| {
             matches!(&input, Input::Prompt(..)) && setup.step != PairStep::Task
         });
@@ -275,9 +298,7 @@ pub async fn run(config: Config, start: Start) -> Result<ExitCode> {
             }
             Input::Shell(cmd) => shell::run_shell_once(&mut app, &cmd),
             Input::Resume(_)
-                if agent
-                    .goal()
-                    .is_some_and(|goal| goal.status == crate::goal::GoalStatus::Working) =>
+                if crate::goal::blocks("Resuming another session", agent.goal()).is_some() =>
             {
                 let note = crate::goal::blocks("Resuming another session", agent.goal())
                     .expect("a goal stands");
@@ -341,7 +362,17 @@ pub async fn run(config: Config, start: Start) -> Result<ExitCode> {
                         app.show_model(&agent, session.config());
                         app.redraw_banner(&agent, &session, &snapshots);
                         app.save_choice(&agent);
-                        app.notice(&format!("Switched to {alias}, keeping the conversation so far. The cache starts over with the new model."));
+                        let rest = session
+                            .config()
+                            .resting(&alias)
+                            .map(|rest| {
+                                format!(
+                                    " It is resting until {}; routes and backups skip it, but you chose it by hand.",
+                                    rest.label()
+                                )
+                            })
+                            .unwrap_or_default();
+                        app.notice(&format!("Switched to {alias}, keeping the conversation so far. The cache starts over with the new model.{rest}"));
                     }
                     Err(e) => app.error_report(&e),
                 }
@@ -447,6 +478,9 @@ pub async fn run(config: Config, start: Start) -> Result<ExitCode> {
                                 format!("SearXNG at {url}, with its key")
                             }
                             ("searxng", Some(url), false) => format!("SearXNG at {url}"),
+                            ("auto", _, false) => {
+                                "automatic: Keenable, DuckDuckGo, then Wikipedia".to_string()
+                            }
                             ("brave", _, false) => {
                                 "Brave, reading its public results page".to_string()
                             }
@@ -500,10 +534,46 @@ pub async fn run(config: Config, start: Start) -> Result<ExitCode> {
                     &mut keys,
                     &mut rx,
                     &preset,
+                    None,
                     &key,
                 )
                 .await?;
             }
+            Input::ProviderKey(name, key) => {
+                provider_key_add(&mut app, &mut session, &mut agent, &name, &key)
+            }
+            Input::ProviderKeyAdd(name, key_name, key, key_env) => provider_key_add_named(
+                &mut app,
+                &mut session,
+                &mut agent,
+                &name,
+                key_name,
+                key,
+                key_env,
+            ),
+            Input::ProviderKeyAction(name, index, action, arg) => provider_key_action(
+                &mut app,
+                &mut session,
+                &mut agent,
+                &name,
+                index,
+                action,
+                arg,
+            ),
+            Input::ProviderNamed(preset, name, key) => {
+                provider_add(
+                    &mut app,
+                    &mut session,
+                    &mut agent,
+                    &mut keys,
+                    &mut rx,
+                    &preset,
+                    Some(&name),
+                    &key,
+                )
+                .await?;
+            }
+
             Input::CustomFetch(flow) => {
                 provider_custom(&mut app, &mut keys, &mut rx, flow).await?;
             }
@@ -549,32 +619,69 @@ pub async fn run(config: Config, start: Start) -> Result<ExitCode> {
             },
             Input::Effort(effort) => {
                 let alias = agent.model_alias().to_string();
-                let efforts = session.config().efforts(&alias);
-                if efforts.contains(&effort) {
-                    if let Err(e) = agent.set_thinking(Thinking::parse(&effort)) {
+                let levels = session.config().levels(&alias);
+                let effort = effort.trim().to_lowercase();
+                let name = effort.split_whitespace().next().unwrap_or_default();
+                match name {
+                    "ultra" | "ultracode" => {
+                        app.notice("That old thinking mode is gone: delegation is always on; pick a thinking level with /effort.");
+                        continue;
+                    }
+                    "persistent" => {
+                        let arg = effort.strip_prefix("persistent").unwrap_or("").trim();
+                        let arg = if arg.is_empty() { "on" } else { arg };
+                        match agent.set_until_done(arg) {
+                            Ok(note) => app.notice(&format!(
+                                "{note} Use /until-done [minutes|on|off] from now on."
+                            )),
+                            Err(e) => app.error_report(&e),
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                if levels.iter().any(|level| level.id == name) {
+                    let thinking = crate::config::Thinking::parse(name);
+                    if let Err(e) = agent.set_thinking(thinking) {
                         app.error_report(&e);
                     }
-
-                    session.set_effort(&alias, &effort);
+                    session.set_effort(&alias, name);
                     let path = crate::config::killi_home().join("config.toml");
-                    if let Err(e) = crate::config::set_model_effort(&path, &alias, &effort) {
+                    if let Err(e) = crate::config::set_model_effort(&path, &alias, name) {
                         app.error_report(&e);
                     }
                     app.show_model(&agent, session.config());
                     app.redraw_banner(&agent, &session, &snapshots);
                     app.save_choice(&agent);
                     app.notice(&format!(
-                        "Thinking effort {effort}, saved as {alias}'s default."
+                        "Thinking effort {name}, saved as {alias}'s default."
                     ));
                 } else {
+                    let names: Vec<&str> = levels.iter().map(|level| level.id.as_str()).collect();
                     app.error(&format!(
-                        "{alias} has no effort “{effort}”; choose one of {}.",
-                        efforts.join(", ")
+                        "{alias} has no thinking level “{effort}”; choose one of {}.",
+                        names.join(", ")
                     ));
                 }
             }
         }
         follow_model(&mut app, &agent, session.config());
+        let now = agent.working_dir();
+        if now != cwd {
+            cwd = now.clone();
+            app.cwd = now.clone();
+            snapshots = Snapshots::new(&now);
+            session.set_place(now.clone());
+            if let Some(live) = &mut app.live {
+                live.update(|entry| {
+                    entry.cwd = now.clone();
+                    entry.tree = crate::live::work_tree(&now);
+                });
+            }
+            if let Err(error) = session.reload_agent(&mut agent) {
+                app.error_report(&error);
+            }
+        }
         app.refresh_branch_async().await;
         app.live_sync(&agent);
         app.draw()?;

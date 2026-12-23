@@ -266,6 +266,7 @@ fn scratch_tree(name: &str) -> (PathBuf, Snapshots) {
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(root.join(".git")).unwrap();
     let mut snaps = Snapshots::new(&root);
+    snaps.big_file_bytes = BIG_FILE;
     snaps.git_dir = root.with_extension("shadow.git");
     let _ = fs::remove_dir_all(&snaps.git_dir);
     (root, snaps)
@@ -398,4 +399,19 @@ fn a_nested_repository_without_a_commit_is_left_out_and_undo_still_works() {
         "theirs"
     );
     clean_up(root, &snaps);
+}
+
+#[test]
+fn undo_is_off_in_the_work_folder_root_and_on_in_a_project() {
+    let dir = crate::test_temp::TempDir::new("killi-snap-work");
+    let root = dir.join("Documents");
+    fs::create_dir_all(&root).unwrap();
+    let project = root.join("app");
+    fs::create_dir_all(&project).unwrap();
+    assert!(
+        disabled_reason(&root, Some(&root))
+            .is_some_and(|reason| reason.contains("work folder's root")),
+    );
+    assert_eq!(disabled_reason(&project, Some(&root)), None);
+    assert_eq!(disabled_reason(&project, None), None);
 }

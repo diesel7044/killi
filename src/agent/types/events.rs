@@ -45,8 +45,6 @@ pub enum Event {
         effort: String,
         what: String,
     },
-
-
     Swarm {
         id: String,
         description: String,

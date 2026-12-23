@@ -30,20 +30,23 @@ fn help_wraps_descriptions_under_their_column() {
         }
         out
     };
-    let rows: Vec<String> = help_rows(60, true).iter().map(|r| bare(r)).collect();
-    let plain: Vec<String> = help_rows(60, false).iter().map(|r| bare(r)).collect();
+    let rows: Vec<String> = help_rows(80, true).iter().map(|r| bare(r)).collect();
+    let plain: Vec<String> = help_rows(80, false).iter().map(|r| bare(r)).collect();
     assert!(
         plain.iter().any(|r| r.contains("Ctrl+J"))
             && !plain.iter().any(|r| r.contains("Shift+Enter"))
     );
-    assert!(rows.iter().all(|r| text::width(r) <= 60));
-    let recap = rows.iter().position(|r| r.starts_with("  /recap")).unwrap();
-    let description = if rows[recap].contains("Recap") {
-        recap
+    assert!(rows.iter().all(|r| text::width(r) <= 80));
+    let settings = rows
+        .iter()
+        .position(|r| r.starts_with("  /settings"))
+        .unwrap();
+    let description = if rows[settings].contains("Change") {
+        settings
     } else {
-        recap + 1
+        settings + 1
     };
-    let column = rows[description].find("Recap").unwrap();
+    let column = rows[description].find("Change").unwrap();
     assert!(
         rows[description + 1].starts_with(&" ".repeat(column)),
         "{:?}",
@@ -484,10 +487,10 @@ fn the_empty_prompt_hints_at_commands_and_at_steering_while_the_agent_works() {
 }
 
 #[test]
-fn a_queued_message_says_ctrl_s_sends_it_now() {
+fn a_waiting_message_says_up_edits_and_ctrl_x_cancels_it() {
     assert_eq!(
         unstyled(&queued_row("fix\nthis")),
-        "❯ fix this (sent at the next step · Ctrl+S sends it now)"
+        "waiting: fix this  (Up: edit, Ctrl+X: cancel)"
     );
 }
 

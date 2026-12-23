@@ -1,5 +1,6 @@
 mod defaults;
 mod import;
+mod keys;
 mod provider;
 
 use super::{
@@ -14,7 +15,6 @@ fn template_parses_without_a_model() {
         "providers are added by /provider or an API key already in the environment"
     );
     assert_eq!(config.default_model, None);
-    assert_eq!(config.agent.swarm, Some(true));
     assert_eq!(config.agent.swarm_parallel, Some(8));
 }
 
@@ -67,7 +67,8 @@ fn thinking_follows_the_model_and_ignores_a_former_global_effort() {
         toml::from_str(&format!("[thinking]\neffort = \"high\"\n{base}")).unwrap();
     assert_eq!(
         legacy.resolve(Some("test/model")).unwrap().thinking,
-        super::Thinking::On
+        super::Thinking::Effort("medium".into()),
+        "without a configured level the middle of the common levels wins"
     );
 
     let own: super::Config = toml::from_str(&format!(
@@ -537,6 +538,79 @@ fn a_provider_ca_file_reaches_the_model_expanded() {
 }
 
 #[test]
+fn a_window_resolves_config_then_served_then_learned_then_catalog() {
+    use std::collections::HashMap;
+
+    use crate::test_temp::{Home, TempDir};
+
+    let dir = TempDir::new("killi-window-order");
+    let _home = Home::set(dir.path());
+    let cache = super::killi_home().join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join("context-windows.json"), r#"{"m":444}"#).unwrap();
+    std::fs::write(cache.join("learned-windows.json"), r#"{"order/m":333}"#).unwrap();
+
+    let root = "http://window-order.invalid/v1";
+    super::served::store(
+        root,
+        HashMap::from([(
+            "m".to_string(),
+            super::served::Served {
+                context_window: Some(222),
+                images: None,
+                ..Default::default()
+            },
+        )]),
+    );
+    let resolve = |base_url: &str, configured: &str| {
+        let source = format!(
+            "[providers.order]\ntype = \"openai\"\nbase_url = \"{base_url}\"\napi_key = \"k\"\n\n\
+             [models.\"order/m\"]\nprovider = \"order\"\nmodel = \"m\"\n{configured}"
+        );
+        let config: super::Config = toml::from_str(&source).unwrap();
+        config.resolve(Some("order/m")).unwrap().context_window
+    };
+    assert_eq!(resolve(root, "max_context_size = 111\n"), Some(111));
+    assert_eq!(resolve(root, ""), Some(222));
+
+    let unlisted = "http://window-order-empty.invalid/v1";
+    assert_eq!(
+        resolve(unlisted, ""),
+        Some(333),
+        "no served row, so learned wins"
+    );
+    std::fs::remove_file(cache.join("learned-windows.json")).unwrap();
+    assert_eq!(resolve(unlisted, ""), Some(444), "then the catalog wins");
+}
+
+#[test]
+fn a_model_known_only_through_the_catalog_resolves_with_its_window() {
+    use crate::test_temp::{Home, TempDir};
+
+    let dir = TempDir::new("killi-catalog-only");
+    let _home = Home::set(dir.path());
+    let cache = super::killi_home().join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(
+        cache.join("context-windows.json"),
+        r#"{"catalog-only-x":65536}"#,
+    )
+    .unwrap();
+    let config: super::Config = toml::from_str(
+        "[providers.p]\ntype = \"openai\"\nbase_url = \"http://catalog-only.invalid/v1\"\napi_key = \"k\"\n\n\
+         [models.\"p/catalog-only-x\"]\nprovider = \"p\"\nmodel = \"org/catalog-only-x\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        config
+            .resolve(Some("p/catalog-only-x"))
+            .unwrap()
+            .context_window,
+        Some(65536)
+    );
+}
+
+#[test]
 fn signing_out_takes_only_that_providers_key_lines() {
     let root = crate::test_temp::TempDir::new("killi-unkey");
     let path = root.join("config.toml");
@@ -567,10 +641,12 @@ fn debug_redacts_the_key() {
 }
 
 #[test]
-fn swarm_mode_starts_on_unless_the_config_says_off() {
-    assert!(super::AgentConfig::default().swarm_on());
-    let off: super::Config = toml::from_str("[agent]\nswarm = false\n").unwrap();
-    assert!(!off.agent.swarm_on());
+fn plan_mode_starts_off_unless_the_config_says_on() {
+    assert!(!super::AgentConfig::default().plan_mode_on());
+    let off: super::Config = toml::from_str("[agent]\nplan_mode = false\n").unwrap();
+    assert!(!off.agent.plan_mode_on());
+    let on: super::Config = toml::from_str("[agent]\nplan_mode = true\n").unwrap();
+    assert!(on.agent.plan_mode_on());
 }
 
 #[test]
@@ -673,7 +749,8 @@ fn a_missing_key_variable_names_the_variable_and_the_fix() {
     assert!(error.contains("model `test/model`"), "{error}");
     assert!(error.contains("$KILLI_TEST_ABSENT_KEY"), "{error}");
     assert!(error.contains("[providers.test]"), "{error}");
-    assert!(error.contains("~/.killi/config.toml"), "{error}");
+    let config_file = crate::config::place::display(&super::killi_home().join("config.toml"));
+    assert!(error.contains(&config_file), "{error}");
     assert!(!error.contains("environment variable not found"), "{error}");
 }
 
@@ -1165,4 +1242,303 @@ fn prompt_section_reads_back_as_the_built_in_guidance() {
     assert_eq!(config.guidance(), crate::prompt::DEFAULT);
     let blank: super::Config = toml::from_str("[prompt]\nsystem = \"  \"").unwrap();
     assert_eq!(blank.guidance(), crate::prompt::DEFAULT);
+}
+
+#[test]
+fn only_a_trailing_all_digit_suffix_names_a_key() {
+    let cases = [
+        ("a/b#2", "a/b", Some(2)),
+        ("a/b", "a/b", None),
+        ("a/b#x", "a/b#x", None),
+        ("a/b#", "a/b#", None),
+        ("a/b#0", "a/b", Some(0)),
+        ("a/b#x#3", "a/b#x", Some(3)),
+        (
+            "a/b#99999999999999999999999",
+            "a/b#99999999999999999999999",
+            None,
+        ),
+    ];
+    for (alias, base, number) in cases {
+        assert_eq!(super::split_key_suffix(alias), (base, number), "{alias}");
+    }
+}
+
+#[test]
+fn efforts_come_from_the_served_list_in_standard_order() {
+    use std::collections::HashMap;
+
+    let root = "http://efforts-test-order.invalid/v1";
+    super::served::store(
+        root,
+        HashMap::from([(
+            "m".to_string(),
+            super::served::Served {
+                efforts: ["xhigh", "odd", "low", "minimal", "high"]
+                    .map(String::from)
+                    .to_vec(),
+                ..Default::default()
+            },
+        )]),
+    );
+    let text = format!(
+        "[providers.p]\ntype = \"openai\"\nbase_url = \"{root}\"\napi_key = \"k\"\n\n\
+         [models.\"p/m\"]\nprovider = \"p\"\nmodel = \"m\"\n"
+    );
+    let config: Config = toml::from_str(&text).unwrap();
+    assert_eq!(
+        config.efforts("p/m"),
+        ["off", "minimal", "low", "high", "xhigh", "odd"],
+        "known levels are ordered, unknown ones follow in served order"
+    );
+    assert_eq!(
+        config.highest_real_effort("p/m"),
+        "xhigh",
+        "an unknown name is never taken as stronger than a known level"
+    );
+
+    let declared: Config =
+        toml::from_str(&(text + "support_efforts = [\"medium\", \"low\"]\n")).unwrap();
+    assert_eq!(
+        declared.efforts("p/m"),
+        ["off", "medium", "low"],
+        "a config list wins over the served one"
+    );
+}
+
+#[test]
+fn aliases_and_default_efforts_work_with_levels() {
+    let config = Config::default();
+    assert_eq!(
+        config.efforts("nobody"),
+        ["off", "on", "low", "medium", "high"]
+    );
+    assert_eq!(config.highest_real_effort("nobody"), "high");
+    assert_eq!(
+        config.thinking_for_effort("nobody", "x-high").wire_effort(),
+        Some("xhigh")
+    );
+    assert_eq!(
+        config.thinking_for_effort("nobody", "none"),
+        super::Thinking::Off
+    );
+}
+
+#[test]
+fn new_config_tables_and_fields_parse_with_old_keys() {
+    let source = concat!(
+        "default_model = \"local/m\"\n",
+        "[providers.local]\n",
+        "type = \"openai\"\n",
+        "base_url = \"http://localhost:8000/v1\"\n",
+        "api_key = \"first\"\n",
+        "api_keys = [\"second\"]\n\n",
+        "[[providers.local.keys]]\n",
+        "name = \"work\"\n",
+        "key = \"third\"\n",
+        "off = false\n\n",
+        "[models.\"local/m\"]\n",
+        "provider = \"local\"\n",
+        "model = \"m\"\n",
+        "max_context_size = 204800\n",
+        "reply_tokens = 16384\n",
+        "slots = 8\n",
+        "public_only = true\n",
+        "compact_at = 168416\n",
+        "summary_tokens = 20000\n",
+        "verbatim_tokens = 45000\n",
+        "after_compact_tokens = 80000\n\n",
+        "[compaction]\n",
+        "summary_tokens = 32000\n",
+        "user_tokens = 20000\n\n",
+        "[routes.review]\n",
+        "purpose = \"review\"\n",
+        "models = [\"local/m\"]\n",
+        "spare = \"local/other\"\n",
+        "effort = \"high\"\n",
+        "off = false\n\n",
+        "[agent]\n",
+        "compact_at = 100000\n",
+    );
+    let config: super::Config = toml::from_str(source).unwrap();
+    assert_eq!(
+        config.providers["local"].key_list(),
+        ["first", "second", "third"]
+    );
+    assert_eq!(
+        config.providers["local"].keys[0].name.as_deref(),
+        Some("work")
+    );
+    assert_eq!(config.compaction.summary_tokens, Some(32_000));
+    assert_eq!(config.routes["review"].purpose, "review");
+    assert_eq!(config.routes["review"].models, ["local/m"]);
+
+    let model = config.resolve(None).unwrap();
+    assert_eq!(model.reply_tokens, Some(16_384));
+    assert_eq!(model.slots, Some(8));
+    assert!(model.public_only);
+    let room = model.room.unwrap();
+    assert_eq!(
+        room.summary_tokens, 20_000,
+        "[models.X] wins over [compaction]"
+    );
+    assert_eq!(
+        room.user_tokens, 20_000,
+        "[compaction] fills what [models.X] leaves"
+    );
+    assert_eq!(
+        room.compact_at, 100_000,
+        "[agent] compact_at is an upper bound"
+    );
+}
+
+#[test]
+fn served_default_level_and_room_follow_the_level_in_use() {
+    use std::collections::HashMap;
+
+    let root = "http://served-default-level.invalid/v1";
+    super::served::store(
+        root,
+        HashMap::from([(
+            "local".to_string(),
+            super::served::Served {
+                context_window: Some(204_800),
+                levels: super::local_ladder(),
+                default_reasoning_level: Some("max".into()),
+                reply_tokens: Some(16_384),
+                ..Default::default()
+            },
+        )]),
+    );
+    let config: super::Config = toml::from_str(&format!(
+        "[providers.p]\ntype = \"openai\"\nbase_url = \"{root}\"\napi_key = \"k\"\n\n\
+         [models.\"p/local\"]\nprovider = \"p\"\nmodel = \"local\"\n"
+    ))
+    .unwrap();
+    let model = config.resolve(Some("p/local")).unwrap();
+    assert_eq!(model.thinking, super::Thinking::Effort("max".into()));
+    assert_eq!(model.thinking_tokens, Some(20_000));
+    assert_eq!(model.room.unwrap().compact_at, 168_416);
+
+    let mut model = model;
+    model.set_thinking(super::Thinking::Effort("high".into()));
+    assert_eq!(model.thinking_tokens, Some(5_000));
+    assert_eq!(model.room.unwrap().compact_at, 183_416);
+    model.set_thinking(super::Thinking::Off);
+    assert_eq!(model.thinking_tokens, Some(0));
+    assert_eq!(
+        model.room.unwrap().compact_at,
+        184_800,
+        "clamped by the summary reserve"
+    );
+}
+
+#[test]
+fn a_full_owner_config_loads_unchanged() {
+    let text = r#"
+default_model = "amd/qwen4-35b-a3b-gsq-uncensored-vision"
+
+[providers.amd]
+type = "openai"
+base_url = "https://proxmox.example.net/v1"
+api_key_env = "AMD_API_KEY"
+
+[providers.opencode-go]
+type = "openai"
+base_url = "https://opencode.ai/inference/go/openai/v1"
+session_header = "x-opencode-session"
+api_key = "***"
+api_keys = ["first", "second"]
+api_key_envs = ["FIRST_ENV"]
+key_pick = "rotate"
+
+[[providers.opencode-go.keys]]
+name = "work"
+key_env = "WORK_KEY"
+
+[[providers.opencode-go.keys]]
+name = "spare"
+key = "spare-key"
+off = true
+
+[models."opencode-go/hy4-flash"]
+provider = "opencode-go"
+model = "hy4-flash"
+capabilities = ["image_in", "thinking", "tool_use"]
+max_context_size = 1048576
+max_output_size = 65536
+support_efforts = ["high"]
+
+[models."amd/qwen4-35b-a3b-gsq-uncensored-vision"]
+provider = "amd"
+model = "qwen4-35b-a3b-gsq-uncensored-vision"
+display_name = "Qwen4 AMD"
+default_effort = "persistent"
+
+[delegation]
+enabled = true
+model = "opencode-go/hy4-flash"
+effort = "high"
+
+[delegation.agents.explore]
+description = "looks around"
+models = ["opencode-go/hy4-flash", "amd/qwen4-35b-a3b-gsq-uncensored-vision"]
+effort = "low"
+enabled = true
+
+[limits]
+web_search_results = 10
+swarm_max_items = 64
+llm_attempts = 5
+compact_percent = 80
+
+[routes.code]
+purpose = "Writing code"
+models = ["opencode-go/hy4-flash", "amd/qwen4-35b-a3b-gsq-uncensored-vision"]
+spare = "amd/qwen4-35b-a3b-gsq-uncensored-vision"
+effort = "high"
+
+[routes.private]
+purpose = "Private data"
+models = ["opencode-go/hy4-flash"]
+"#;
+    let config: Config = toml::from_str(text).unwrap();
+    assert_eq!(
+        config.default_model.as_deref(),
+        Some("amd/qwen4-35b-a3b-gsq-uncensored-vision")
+    );
+    assert_eq!(config.providers.len(), 2);
+    let go = &config.providers["opencode-go"];
+    assert_eq!(go.api_keys, ["first", "second"]);
+    assert_eq!(go.api_key_envs, ["FIRST_ENV"]);
+    assert_eq!(go.key_pick, Some(super::KeyPick::Rotate));
+    assert_eq!(go.keys.len(), 2);
+    assert_eq!(go.keys[0].name.as_deref(), Some("work"));
+    assert!(go.keys[1].off);
+    assert_eq!(config.models.len(), 2);
+    assert_eq!(config.delegation.enabled, Some(true));
+    assert_eq!(
+        config.delegation.model.as_deref(),
+        Some("opencode-go/hy4-flash")
+    );
+    assert_eq!(
+        config.delegation.agents["explore"].models.as_deref(),
+        Some(
+            &[
+                "opencode-go/hy4-flash".to_string(),
+                "amd/qwen4-35b-a3b-gsq-uncensored-vision".to_string()
+            ][..]
+        )
+    );
+    assert_eq!(config.limits.web_search_results, Some(10));
+    assert_eq!(config.limits.swarm_max_items, Some(64));
+    assert_eq!(config.limits.llm_attempts, Some(5));
+    assert_eq!(config.limits.compact_percent, Some(80));
+    assert_eq!(config.routes.len(), 2);
+    assert_eq!(config.routes["code"].models.len(), 2);
+    assert_eq!(
+        config.routes["code"].spare,
+        ["amd/qwen4-35b-a3b-gsq-uncensored-vision"]
+    );
+    assert_eq!(config.routes["private"].purpose, "Private data");
 }

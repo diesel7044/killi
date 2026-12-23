@@ -1,11 +1,13 @@
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
-pub(crate) const MAX_LINE: usize = 32 * 1024 * 1024;
+fn max_line() -> usize {
+    crate::limits::size(crate::limits::get().broker_line_bytes)
+}
 
 pub(crate) async fn read_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
 ) -> std::io::Result<Option<String>> {
-    read_capped(reader, MAX_LINE).await
+    read_capped(reader, max_line()).await
 }
 
 pub(super) async fn read_capped<R: AsyncBufRead + Unpin>(

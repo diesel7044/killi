@@ -24,6 +24,7 @@ impl App {
         self.streamed_bytes = 0;
         self.later_noted = false;
         self.last_end = None;
+        self.taken_back = None;
     }
 
     pub(in crate::tui) fn end_busy(&mut self) {
@@ -48,6 +49,7 @@ impl App {
         let elapsed = self.busy.map(|t| t.elapsed()).unwrap_or_default();
         self.release_prompt();
         self.end_busy();
+        self.sync_saved_plan();
         if let Some(asking) = self.asking.take() {
             let _ = asking.question.reply.send(String::new());
         }
@@ -199,6 +201,7 @@ impl App {
         self.controls.steer.borrow_mut().clear();
         self.schedules = Schedule::default();
         self.queued.clear();
+        self.taken_back = None;
         self.send_now = false;
         self.swarm_send_armed = false;
         self.todos.clear();

@@ -1,3 +1,4 @@
+use super::leftovers;
 use super::orchestrator::{MAX_REVIEWS, Stage};
 use super::*;
 
@@ -40,7 +41,7 @@ impl Agent {
             None
         };
         let work = Box::pin(self.run_prompt(user, images, typed));
-        match remaining {
+        let outcome = match remaining {
             Some(remaining) => match tokio::time::timeout(remaining, work).await {
                 Ok(result) => result,
                 Err(_) => {
@@ -49,7 +50,11 @@ impl Agent {
                 }
             },
             None => work.await,
+        };
+        if outcome.is_ok() {
+            self.close_request_goal()?;
         }
+        outcome
     }
 
     async fn run_prompt(
@@ -69,6 +74,9 @@ impl Agent {
         self.pending_prompt = None;
 
         let typed = typed && self.depth == 0 && !self.settings.peer_task;
+        if typed {
+            self.arm_until_done(user)?;
+        }
 
         let submitted = if typed {
             self.hook("UserPromptSubmit", None, json!({"prompt": user}))
@@ -79,7 +87,13 @@ impl Agent {
         if let Some(reason) = submitted.block {
             return Err(anyhow!("a hook blocked this prompt: {reason}"));
         }
+        let persistent = self.depth == 0 && self.goal().is_some_and(|goal| goal.running());
+        let deadline = persistent.then(|| self.goal_deadline()).flatten();
+        let goal_text = self.goal().map(|goal| goal.text).unwrap_or_default();
         let mut notes = Vec::new();
+        if persistent {
+            notes.push(persistent::start_note(self, &goal_text, deadline));
+        }
         let failed_on = self.failed_on.take();
         if std::mem::take(&mut self.interrupted) {
             notes.push(interrupted_note(
@@ -159,7 +173,8 @@ impl Agent {
         let mut continued_text = String::new();
 
         let mut held = String::new();
-        let mut overflow_compacted = false;
+        let mut persistent_answer = String::new();
+        let mut overflow_compactions = 0;
         let mut media_stripped = false;
         let mut screen = None;
         let mut skydive_only = false;
@@ -174,12 +189,25 @@ impl Agent {
         let mut skipped_unchecked = false;
 
         let mut told_unstarted = false;
+        let mut leftovers = leftovers::Leftovers::start(&self.ctx);
+        let mut told_leftovers = false;
+        let mut no_progress = 0;
+        let mut seen_texts: HashSet<String> = HashSet::new();
         let mut called = false;
         let mut reviews: u32 = 0;
         let (cap, _) = self.step_limit();
         let mut steps: u32 = 0;
         let mut wrapping = false;
         loop {
+            if persistent && deadline.is_some_and(|at| self.now() >= at) {
+                let reason = self
+                    .goal()
+                    .and_then(|goal| goal.deadline_ms)
+                    .map(|deadline| format!("Deadline passed at {deadline} UNIX ms."))
+                    .unwrap_or_else(|| "Deadline passed.".to_string());
+                self.block_goal(&reason)?;
+                return Ok((answer(held, continued_text), Stop::Completed));
+            }
             if self.pending_steer() {
                 skydive_only = false;
             }
@@ -195,9 +223,14 @@ impl Agent {
             }
             let reply = match self.request(screen.take()).await {
                 Ok(reply) => reply,
-                Err(error) if !overflow_compacted && is_overflow(&error) => {
-                    overflow_compacted = true;
-                    match self.compact_with(None, CompactMode::Reduced).await {
+                Err(error) if overflow_compactions < 3 && is_overflow(&error) => {
+                    overflow_compactions += 1;
+                    let restore = self.note_does_not_fit(&error);
+                    let compacted = self.compact_with(None, CompactMode::Reduced).await;
+                    if let Some(restore) = restore {
+                        restore.restore(self);
+                    }
+                    match compacted {
                         Ok(()) => {}
                         Err(error) if error.downcast_ref::<budget::BudgetExhausted>().is_some() => {
                             let reason = *error.downcast_ref::<budget::BudgetExhausted>().unwrap();
@@ -206,7 +239,6 @@ impl Agent {
                         }
                         Err(error) => return Err(error),
                     }
-
                     wrapping = false;
                     continue;
                 }
@@ -228,18 +260,24 @@ impl Agent {
             };
             steps += 1;
 
-            overflow_compacted = false;
+            overflow_compactions = 0;
             media_stripped = false;
             let truncated = reply.finish_reason.as_deref() == Some("length");
             if truncated && thought_only(&reply) {
-                self.drop_cut_thought(&reply)?;
+                let keep = self.can_keep_cut_thought(&reply);
+                if keep {
+                    self.record_reply(&reply)?;
+                } else {
+                    self.drop_cut_thought(&reply)?;
+                }
                 if continuations < MAX_CONTINUATIONS {
                     continuations += 1;
-                    self.push(json!({"role": "user", "content": CUT_THINKING}))?;
+                    self.push(json!({"role": "user", "content": if keep { CUT_THINKING_CONTINUE } else { CUT_THINKING }}))?;
                     continue;
                 }
-
-                self.end_wrap_up(&[], stop_blocks > 0).await?;
+                if !keep {
+                    self.end_wrap_up(&[], stop_blocks > 0).await?;
+                }
                 let stop = if wrapping {
                     Stop::StepLimit
                 } else {
@@ -254,6 +292,28 @@ impl Agent {
                 return Ok((answer(held, continued_text), Stop::StepLimit));
             }
             if calls.is_empty() {
+                if persistent
+                    && !truncated
+                    && let Some(before) = persistent::before_done(&reply.text)
+                {
+                    let running = self.ctx.tasks.borrow().running();
+                    if self.depth == 0
+                        && self.clean_up_note(
+                            &mut leftovers,
+                            &mut told_leftovers,
+                            running,
+                            &mut held,
+                            &reply,
+                        )?
+                    {
+                        continue;
+                    }
+                    self.finish_goal("")?;
+                    return Ok((
+                        persistent::final_answer(persistent_answer, held, continued_text, before),
+                        Stop::Completed,
+                    ));
+                }
                 if truncated && continuations < MAX_CONTINUATIONS {
                     continuations += 1;
                     continued_text.push_str(&reply.text);
@@ -261,6 +321,11 @@ impl Agent {
                     continue;
                 }
                 if self.pending_steer() {
+                    if persistent {
+                        let mut all_text = continued_text;
+                        all_text.push_str(&reply.text);
+                        return Ok((answer(held, all_text), Stop::Completed));
+                    }
                     continue;
                 }
                 if !truncated && skipped_unchecked {
@@ -363,13 +428,93 @@ impl Agent {
                         json!({"stop_hook_active": stop_blocks > 0}),
                     )
                     .await;
-
+                let stopped_by_hook = stop.halt.is_some();
+                let hook_continued = stop.block.is_some() && stop_blocks < 3;
                 if let Some(reason) = &stop.halt {
                     (self.sink)(Event::Notice(format!("A hook ended the turn: {reason}")));
                 } else if let Some(reason) = stop.block.filter(|_| stop_blocks < 3) {
                     stop_blocks += 1;
                     self.push(json!({"role": "user", "content": format!("<system-reminder>A hook asked you to keep going: {reason}</system-reminder>")}))?;
                     self.hold_reply(&mut held, &reply.text);
+                    continue;
+                }
+                if !truncated && self.depth == 0 {
+                    let running = if told_left_running {
+                        Vec::new()
+                    } else {
+                        self.ctx.tasks.borrow().running()
+                    };
+                    if self.clean_up_note(
+                        &mut leftovers,
+                        &mut told_leftovers,
+                        running,
+                        &mut held,
+                        &reply,
+                    )? {
+                        continue;
+                    }
+                }
+                let mut all_text = continued_text.clone();
+                all_text.push_str(&reply.text);
+                let final_text = answer(held.clone(), all_text);
+                if persistent && !truncated && !stopped_by_hook && !hook_continued {
+                    if let Some(before) = persistent::before_done(&reply.text) {
+                        self.finish_goal("")?;
+                        return Ok((
+                            persistent::final_answer(
+                                persistent_answer,
+                                held,
+                                continued_text,
+                                before,
+                            ),
+                            Stop::Completed,
+                        ));
+                    }
+                    let out_of_time = deadline.is_some_and(|at| self.now() >= at);
+                    if out_of_time {
+                        let reason = self
+                            .goal()
+                            .and_then(|goal| goal.deadline_ms)
+                            .map(|deadline| format!("Deadline passed at {deadline} UNIX ms."))
+                            .unwrap_or_else(|| "Deadline passed.".to_string());
+                        self.block_goal(&reason)?;
+                        return Ok((final_text, Stop::Completed));
+                    }
+                    if self.pending_steer() {
+                        return Ok((final_text, Stop::Completed));
+                    }
+                    let changed = self.controls.changed.replace(false);
+                    let text = reply.text.trim();
+                    let fresh = !text.is_empty()
+                        && persistent::before_done(&reply.text).is_none()
+                        && seen_texts.insert(text.to_string());
+                    if fresh || changed {
+                        no_progress = 0;
+                    } else {
+                        no_progress += 1;
+                    }
+                    if no_progress >= persistent::MAX_NO_PROGRESS {
+                        self.block_goal(&format!(
+                            "Stopped after {} rounds without progress.",
+                            persistent::MAX_NO_PROGRESS
+                        ))?;
+                        (self.sink)(Event::Notice(format!(
+                            "Work until done stopped after {} rounds without progress.",
+                            persistent::MAX_NO_PROGRESS
+                        )));
+                        return Ok((final_text, Stop::Completed));
+                    }
+                    continued_text.push_str(&reply.text);
+                    continued_text.push_str("\n\n");
+                    persistent_answer = final_text;
+                    (self.sink)(Event::Notice(format!(
+                        "Work until done: continuing within the request; {}.",
+                        persistent::deadline_text(deadline)
+                    )));
+                    self.push(json!({
+                        "role": "user",
+                        "content": persistent::continue_note(&goal_text, deadline)
+                    }))?;
                     continue;
                 }
                 continued_text.push_str(&reply.text);
@@ -407,7 +552,9 @@ impl Agent {
                     Stop::Completed,
                 ));
             }
+            leftovers.watch(&calls, &self.ctx.cwd());
             let batch = self.execute_calls(calls, truncated).await?;
+            leftovers.done();
             screen = batch.screen;
             skydive_only |= screen.is_some();
             if self
@@ -421,6 +568,30 @@ impl Agent {
                 return Ok((String::new(), Stop::RepeatBreaker));
             }
         }
+    }
+
+    fn clean_up_note(
+        &mut self,
+        leftovers: &mut leftovers::Leftovers,
+        told: &mut bool,
+        running: Vec<String>,
+        held: &mut String,
+        reply: &Reply,
+    ) -> Result<bool> {
+        if *told {
+            return Ok(false);
+        }
+        *told = true;
+        let Some(note) = leftovers.note(running) else {
+            return Ok(false);
+        };
+        (self.sink)(Event::Notice(
+            "Some things from this turn are still open. Asked the agent to clean up before answering."
+                .into(),
+        ));
+        self.push(json!({"role": "user", "content": note}))?;
+        self.hold_reply(held, &reply.text);
+        Ok(true)
     }
 
     fn note_date(&mut self) -> Option<String> {
@@ -443,9 +614,9 @@ impl Agent {
 
     pub(super) async fn before_request(&mut self) -> Result<()> {
         if self.compaction_due() {
-            let (context, suffix, _, _) = self.compaction_pressure().unwrap_or_default();
-            if let Err(error) = self.compact(None).await {
-                self.compact_floor = context.saturating_add(suffix);
+            let before = self.context_now();
+            if let Err(error) = self.compact_with(None, CompactMode::Full).await {
+                self.compact_floor = before;
                 (self.sink)(Event::Notice(format!(
                     "Compaction failed: {error:#}. Continuing without it."
                 )));
@@ -471,19 +642,23 @@ impl Agent {
             self.plan_announced = plan;
             self.push(json!({"role": "user", "content": if plan { plan::ON } else { plan::OFF }}))?;
         }
-        let swarming = self.controls.swarm.get();
-        let cap = self.swarm_parallel.get();
-
+        let swarm_cap = self.swarm_parallel.get();
         if self.depth == 0
-            && (swarming != self.swarm_announced || (swarming && cap != self.swarm_cap.get()))
+            && self.has_delegation_tool()
+            && (!self.swarm_announced || self.swarm_cap.get() != swarm_cap)
         {
-            self.swarm_announced = swarming;
-            self.swarm_cap.set(if swarming { cap } else { 0 });
-            self.push(json!({"role": "user", "content": if swarming {
-                swarm::on(cap)
-            } else {
-                swarm::OFF.to_string()
-            }}))?;
+            self.swarm_announced = true;
+            self.swarm_cap.set(swarm_cap);
+            self.push(json!({"role": "user", "content": swarm::on(swarm_cap)}))?;
+        }
+        if self.depth == 0
+            && self.has_delegation_tool()
+            && crate::delegation::needs_delegation_reminder(
+                &self.messages,
+                !self.delegation.names().is_empty(),
+            )
+        {
+            self.push(json!({"role": "user", "content": crate::delegation::DELEGATE_REMINDER}))?;
         }
         let concise = self.controls.verbosity.get() == Verbosity::UltraConcise;
         if concise != self.concise_announced && self.depth == 0 {
@@ -538,6 +713,50 @@ impl Agent {
             bail!(
                 "The session goal passed its deadline and is blocked; extend it with /goal deadline or clear it."
             );
+        }
+        Ok(())
+    }
+
+    pub fn retract(&mut self) -> Result<bool> {
+        let Some(prompt) = self.pending_prompt.take() else {
+            return Ok(false);
+        };
+        let end = prompt.at + prompt.count;
+        if prompt.count == 0
+            || self.messages.len() < end
+            || self.messages[prompt.at]["role"] != "user"
+        {
+            return Ok(false);
+        }
+        let mut kept = (*self.messages).clone();
+        kept.drain(prompt.at..end);
+        let mut numbers = self.message_numbers.clone();
+        numbers.drain(prompt.at..end);
+        let recorded = self.session.record(&json!({
+            "type": "compaction",
+            "cause": {"retracted": prompt.at},
+            "messages": kept,
+            "message_numbers": numbers,
+        }));
+        if let Err(error) = recorded {
+            self.pending_prompt = Some(prompt);
+            return Err(error);
+        }
+        self.messages = Rc::new(kept);
+        self.message_numbers = numbers;
+        self.accounted_messages = self.accounted_messages.min(prompt.at);
+        self.date.clear();
+        let mut notes = prompt.notes;
+        notes.append(&mut self.next_notes);
+        self.next_notes = notes;
+        self.share();
+        Ok(true)
+    }
+
+    fn push_peer_notes(&mut self) -> Result<()> {
+        let notes: Vec<String> = self.controls.peer_notes.borrow_mut().drain(..).collect();
+        for note in notes {
+            self.push(json!({"role": "user", "content": note}))?;
         }
         Ok(())
     }

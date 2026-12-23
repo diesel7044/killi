@@ -3,19 +3,23 @@ mod awake;
 mod broker;
 mod config;
 mod crash;
+mod delegation;
 mod fs_atomic;
 mod goal;
 mod hooks;
 mod image;
 mod later;
+mod limits;
 mod live;
 mod llm;
 mod login;
 mod mcp;
+mod media;
 mod memory;
 mod mode;
 mod plan;
 mod printer;
+mod project;
 mod prompt;
 mod session;
 mod setup;
@@ -28,6 +32,7 @@ mod tools;
 mod tui;
 mod update;
 mod verbosity;
+mod work;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -52,7 +57,8 @@ Usage:
   killi <prompt> [-m <model>] [-c]            Start interactive and send the first prompt
   killi -c | --continue                        Continue the latest session in this folder
   killi -r | --resume [<log>|<id>]             Pick an earlier session (or open a log or session id) and continue it
-  killi -p <prompt> [-m <model>] [-c] [--json] Run one task, print the answer and exit
+  killi -p <prompt> [-m <model>] [-c] [--json] [--effort <level>] [--until-done [minutes]]
+                                            Run one task, print the answer and exit
   killi init                                   Write a starting ~/.killi/config.toml, or add [prompt] to yours
   killi import [tool] [--force]                Copy providers, models and MCP servers from another agent
   killi login [<service>]                      Sign in to chatgpt, opencode-go, muse-code, command-code or grok, adding its models
@@ -71,12 +77,18 @@ Usage:
 
 Config: ~/.killi/config.toml";
 
+fn usage() -> String {
+    USAGE.replace("~/.killi", &config::place::display(&config::killi_home()))
+}
+
 #[derive(Default)]
 struct Options {
     prompt: Option<String>,
 
     initial_prompt: Option<String>,
     model: Option<String>,
+    effort: Option<String>,
+    until_done: Option<u32>,
     json: bool,
     continue_last: bool,
     resume: Option<Option<PathBuf>>,
@@ -88,6 +100,10 @@ fn main() -> ExitCode {
     if args.first().is_some_and(|arg| arg == "skydive-panel") {
         let language = args.get(1).map_or("", String::as_str);
         return ExitCode::from(tools::skydive::panel(language) as u8);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(code) = tools::webkit::render_page(&args) {
+        return code;
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -104,6 +120,9 @@ fn main() -> ExitCode {
 }
 
 async fn dispatch(args: Vec<String>) -> Result<ExitCode> {
+    if let Ok(config) = config::Config::load() {
+        limits::set(config.limits);
+    }
     match args.first().map(String::as_str) {
         Some("init") => config::init().map(|()| ExitCode::SUCCESS),
         Some("import") => config::import_command(&args[1..]).map(|()| ExitCode::SUCCESS),
@@ -142,7 +161,7 @@ async fn dispatch(args: Vec<String>) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Some("-h" | "--help") => {
-            printer::say(USAGE)?;
+            printer::say(usage())?;
             Ok(ExitCode::SUCCESS)
         }
         _ => {
@@ -154,11 +173,27 @@ async fn dispatch(args: Vec<String>) -> Result<ExitCode> {
                 login::commandcode_offer(options.model.as_deref()).await?;
             }
             quit_on_signals();
-            let config = config::Config::load()?;
-            let cwd = std::env::current_dir()?;
-            let last = || newest_available(session::list(&cwd));
+            let mut config = config::Config::load()?;
+            if let Some(effort) = options.effort.as_deref() {
+                apply_effort(&mut config, options.model.as_deref(), effort)?;
+            }
+            limits::set(config.limits);
+            let started_in = std::env::current_dir()?;
+            let cwd = work::start_folder(&started_in, &config);
+            let moved = cwd != started_in;
+            if moved {
+                std::env::set_current_dir(&cwd)?;
+                if !options.json && options.prompt.is_some() {
+                    printer::say(format_args!(
+                        "Working in {} (started from {}).",
+                        config::place::display(&cwd),
+                        config::place::display(&started_in)
+                    ))?;
+                }
+            }
+            let last = || newest_available(session::list_merged(&[&cwd, &started_in]));
             let resume = match (&options.resume, options.continue_last) {
-                (Some(Some(path)), _) => Some(session::named(&cwd, path)),
+                (Some(Some(path)), _) => Some(session::named_in(&[&cwd, &started_in], path)),
                 (_, true) => Some(last().ok_or_else(|| {
                     anyhow::anyhow!("no earlier session in this folder to continue")
                 })?),
@@ -166,14 +201,24 @@ async fn dispatch(args: Vec<String>) -> Result<ExitCode> {
             };
             match options.prompt {
                 Some(prompt) => {
-                    run_once(config, &options.model, resume, prompt, options.json).await
+                    run_once(
+                        config,
+                        &options.model,
+                        resume,
+                        prompt,
+                        options.json,
+                        options.until_done,
+                    )
+                    .await
                 }
                 None => {
                     let pick_session = matches!(options.resume, Some(None));
 
                     let bare =
                         resume.is_none() && !pick_session && options.initial_prompt.is_none();
-                    let cut_off = bare.then(|| session::cut_off_latest(&cwd)).flatten();
+                    let cut_off = bare
+                        .then(|| session::cut_off_latest_of(&[&cwd, &started_in]))
+                        .flatten();
                     tui::run(
                         config,
                         tui::Start {
@@ -182,7 +227,9 @@ async fn dispatch(args: Vec<String>) -> Result<ExitCode> {
                             cut_off: cut_off.is_some(),
                             pick_session,
                             initial_prompt: options.initial_prompt,
+                            from: moved.then(|| started_in.clone()),
                         },
+                        options.until_done,
                     )
                     .await
                 }
@@ -272,6 +319,36 @@ fn quit_on_hangup_or_terminate() {
     });
 }
 
+fn apply_effort(config: &mut config::Config, model: Option<&str>, effort: &str) -> Result<()> {
+    match effort.split_whitespace().next().unwrap_or_default() {
+        "ultra" | "ultracode" => {
+            bail!(
+                "That old thinking mode is gone: delegation is always on; pick a thinking level with --effort."
+            )
+        }
+        "persistent" => bail!("Use --until-done [minutes] to work until done."),
+        _ => {}
+    }
+    let alias = model
+        .or(config.default_model.as_deref())
+        .map(str::to_string)
+        .unwrap_or_default();
+    let levels = config.levels(&alias);
+    if !levels.iter().any(|level| level.id == effort) {
+        let names: Vec<&str> = levels.iter().map(|level| level.id.as_str()).collect();
+        bail!(
+            "No thinking level `{effort}` here; choose one of {}.",
+            names.join(", ")
+        );
+    }
+    config.thinking.enabled = Some(true);
+    let base = config::split_key_suffix(&alias).0;
+    if let Some(entry) = config.models.get_mut(base) {
+        entry.default_effort = Some(effort.to_string());
+    }
+    Ok(())
+}
+
 fn parse(args: Vec<String>) -> Result<Options> {
     let mut options = Options::default();
     let mut args = args.into_iter().peekable();
@@ -285,6 +362,28 @@ fn parse(args: Vec<String>) -> Result<Options> {
                 )
             }
             "-m" | "--model" => options.model = args.next(),
+            "--effort" => {
+                options.effort = Some(
+                    args.next()
+                        .filter(|value| !value.trim().is_empty())
+                        .ok_or_else(|| anyhow::anyhow!("--effort needs a thinking level"))?
+                        .to_lowercase(),
+                )
+            }
+            "--until-done" => {
+                let minutes = match args.next_if(|next| !next.starts_with('-')) {
+                    Some(value) => value.parse::<u32>().map_err(|_| {
+                        anyhow::anyhow!(
+                            "--until-done needs a whole number of minutes, or no number"
+                        )
+                    })?,
+                    None => config::Config::load()
+                        .ok()
+                        .and_then(|config| config.agent.persistent_minutes)
+                        .unwrap_or(60),
+                };
+                options.until_done = Some(minutes);
+            }
             "--prompt" => {
                 options.initial_prompt = Some(
                     args.next()
@@ -313,11 +412,14 @@ fn parse(args: Vec<String>) -> Result<Options> {
                     slot @ None => *slot = Some(word.to_string()),
                 }
             }
-            other => bail!("unknown argument `{other}`\n\n{USAGE}"),
+            other => bail!("unknown argument `{other}`\n\n{}", usage()),
         }
     }
     if options.prompt.is_some() && options.initial_prompt.is_some() {
-        bail!("use either -p or a positional prompt, not both\n\n{USAGE}");
+        bail!(
+            "use either -p or a positional prompt, not both\n\n{}",
+            usage()
+        );
     }
     Ok(options)
 }
@@ -335,6 +437,7 @@ async fn run_once(
     resume: Option<PathBuf>,
     prompt: String,
     json_mode: bool,
+    until_done: Option<u32>,
 ) -> Result<ExitCode> {
     tui::install_crash_hook();
     let cwd = std::env::current_dir()?;
@@ -349,7 +452,6 @@ async fn run_once(
         Rc::new(move |event| printer.borrow_mut().event(event))
     };
     let mut controls = Controls::default();
-    controls.swarm.set(setup.config().agent.swarm_on());
     controls.verbosity.set(setup.config().agent.verbosity());
     controls.mode.set(setup.config().agent.mode());
 
@@ -365,9 +467,12 @@ async fn run_once(
         Some(log) => setup.resume(log, controls, sink)?,
         None => setup.start(controls, sink)?,
     };
+    if let Some(minutes) = until_done {
+        agent.set_until_done(&minutes.to_string())?;
+    }
     if let Some(live) = &mut live {
         live.update(|e| {
-            e.model = agent.model_alias().to_string();
+            live::note_model(e, &agent.client().model);
             e.log = agent.session.log_path.clone();
             e.working = true;
             e.prompt =
@@ -386,7 +491,7 @@ async fn run_once(
             "{}killi {} · {}{info}{}\n",
             p.dim,
             env!("CARGO_PKG_VERSION"),
-            agent.model_alias(),
+            agent.model_alias_with_key(),
             p.reset
         );
         p.note(&line);
@@ -411,6 +516,13 @@ async fn run_once(
         None => Err(printer::Closed.into()),
     };
     let stopped = agent.stop_tasks();
+    if let Some(live) = &mut live {
+        let now = agent.working_dir();
+        live.update(|entry| {
+            entry.cwd = now.clone();
+            entry.tree = live::work_tree(&now);
+        });
+    }
     let stats = &agent.stats;
     let elapsed = started.elapsed();
 
@@ -434,6 +546,7 @@ async fn run_once(
             "model": agent.model_alias(),
             "session_id": agent.session.id,
             "session_log": agent.session.log_path,
+            "cwd": agent.working_dir(),
             "requests": stats.requests,
             "tool_calls": stats.tool_calls,
             "prompt_tokens": stats.usage.prompt,

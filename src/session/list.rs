@@ -12,6 +12,17 @@ pub struct Listed {
 }
 
 pub fn list(cwd: &Path) -> Vec<Listed> {
+    list_in(cwd)
+}
+
+pub fn list_merged(dirs: &[&Path]) -> Vec<Listed> {
+    let mut sessions: Vec<Listed> = dirs.iter().flat_map(|dir| list(dir)).collect();
+    sessions.sort_by_key(|s| std::cmp::Reverse(s.modified));
+    sessions.dedup_by(|a, b| a.path == b.path);
+    sessions
+}
+
+fn list_in(cwd: &Path) -> Vec<Listed> {
     let Ok(entries) = fs::read_dir(project_dir(cwd)) else {
         return Vec::new();
     };

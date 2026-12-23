@@ -4,7 +4,7 @@ mod commandcode;
 mod error;
 mod history;
 mod openai;
-mod pacer;
+pub(crate) mod pacer;
 mod responses;
 mod tokens;
 
@@ -18,11 +18,13 @@ use futures_util::StreamExt;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
-use crate::config::{Plan, Protocol, ResolvedModel, Surface};
+#[cfg(test)]
+use crate::config::KeyPick;
+use crate::config::{KeyFailure, KeyRing, Plan, Protocol, ResolvedModel, Surface};
 
 use error::{
-    LONGEST_WAIT, backoff, body_excerpt, classify, classify_stream_error, classify_stream_status,
-    excerpt, transport_failure,
+    LONGEST_WAIT, backoff, body_excerpt, body_text, classify, classify_stream_error,
+    classify_stream_status, excerpt, transport_failure,
 };
 use history::{
     MAX_STREAMED_CALLS, arguments_object, arguments_valid, content_text, image_url, inverted_names,
@@ -44,12 +46,33 @@ pub(crate) use tokens::{IMAGE_OMITTED, IMAGE_TOKEN_RESERVE};
 use tokens::{OUTPUT_SAFETY_TOKENS, estimated_input_tokens};
 
 const MAX_ATTEMPTS: u32 = 10;
-
 const TRANSPORT_ATTEMPTS: u32 = 3;
 
-const HARD_ATTEMPTS: u32 = 2 * MAX_ATTEMPTS;
+#[derive(Clone, Copy)]
+struct Attempts {
+    max: u32,
+    transport: u32,
+}
 
-const MAX_WAIT: Duration = Duration::from_secs(180);
+impl Attempts {
+    fn configured() -> Self {
+        let limits = crate::limits::get();
+        Self {
+            max: crate::limits::pick(limits.llm_attempts, MAX_ATTEMPTS),
+            transport: crate::limits::pick(limits.llm_transport_attempts, TRANSPORT_ATTEMPTS),
+        }
+    }
+
+    fn hard(&self) -> u32 {
+        self.max.saturating_mul(2)
+    }
+
+    #[cfg(test)]
+    const UPSTREAM: Self = Self {
+        max: MAX_ATTEMPTS,
+        transport: TRANSPORT_ATTEMPTS,
+    };
+}
 
 const EXCERPT_BYTES: usize = 8_192;
 
@@ -70,6 +93,9 @@ pub struct Client {
 
     surface: Surface,
     wait_budget: Duration,
+    attempts: Attempts,
+    stream_id: Rc<RefCell<Option<String>>>,
+    streaming: Rc<Cell<bool>>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -137,6 +163,7 @@ pub enum Delta<'a> {
     Reasoning(&'a str),
 
     Tool(&'a str),
+    Notice(String),
     Retry {
         attempt: u32,
         wait: Duration,
@@ -189,13 +216,15 @@ trait StreamParser {
     fn finish(&mut self, reply: &mut Reply) -> Result<(), Failure>;
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Failure {
     kind: ErrorKind,
+    needs: Option<u64>,
+    fits: Option<u64>,
     status: Option<u16>,
     retryable: bool,
     retry_after: Option<Duration>,
-
+    server_wait: Option<Duration>,
     max_attempts: Option<u32>,
 
     pre_stream: bool,
@@ -206,9 +235,12 @@ impl Failure {
     fn of(kind: ErrorKind, status: Option<u16>, retryable: bool, message: String) -> Self {
         Self {
             kind,
+            needs: None,
+            fits: None,
             status,
             retryable,
             retry_after: None,
+            server_wait: None,
             max_attempts: None,
             pre_stream: false,
             message,
@@ -246,10 +278,14 @@ impl Client {
         model
             .capabilities
             .validate_thinking(&model.alias, &model.thinking)?;
-        let mut builder = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .connect_timeout(Duration::from_secs(30))
-            .read_timeout(Duration::from_secs(300));
+        let limits = crate::limits::get();
+        let mut builder = reqwest::Client::builder().user_agent(USER_AGENT);
+        if let Some(connect) = crate::limits::secs_opt(limits.llm_connect_timeout) {
+            builder = builder.connect_timeout(connect);
+        }
+        if let Some(read) = crate::limits::secs_opt(limits.llm_read_timeout) {
+            builder = builder.read_timeout(read);
+        }
         if let Some(ca_file) = &model.ca_file {
             let pem = std::fs::read(ca_file)
                 .with_context(|| format!("could not read ca_file {ca_file}"))?;
@@ -259,6 +295,13 @@ impl Client {
             );
         }
         let http = builder.build()?;
+        let mut model = model;
+        model.keys = Some(
+            model
+                .keys
+                .clone()
+                .unwrap_or_else(|| KeyRing::single(&model.provider, &model.api_key)),
+        );
         Ok(Self {
             http,
             model,
@@ -267,8 +310,77 @@ impl Client {
             answered: Rc::new(Cell::new(false)),
             dropped: Rc::new(RefCell::new(HashSet::new())),
             surface,
-            wait_budget: MAX_WAIT,
+            wait_budget: crate::limits::secs(limits.llm_max_wait),
+            attempts: Attempts::configured(),
+            stream_id: Rc::new(RefCell::new(None)),
+            streaming: Rc::new(Cell::new(false)),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn upstream(model: ResolvedModel) -> Result<Self> {
+        let mut client = Self::new(model)?;
+        client.attempts = Attempts::UPSTREAM;
+        Ok(client)
+    }
+
+    pub fn can_end_thinking(&self) -> bool {
+        self.model
+            .levels
+            .iter()
+            .any(|level| level.thinking_tokens.is_some())
+    }
+
+    pub async fn end_thinking(&self) -> bool {
+        if !self.streaming.get() || !self.can_end_thinking() {
+            return false;
+        }
+        let Some(id) = self.stream_id.borrow().clone() else {
+            return false;
+        };
+        let url = format!(
+            "{}/chat/completions/control",
+            self.model.base_url.trim_end_matches('/')
+        );
+        let body =
+            serde_json::to_vec(&json!({ "id": id, "action": "reasoning_end" })).unwrap_or_default();
+        let mut request = self
+            .http
+            .post(&url)
+            .header("authorization", format!("Bearer {}", self.model.key()))
+            .header("content-type", "application/json")
+            .body(body);
+        for (name, value) in &self.model.headers {
+            request = request.header(name.as_str(), value.as_str());
+        }
+        request
+            .send()
+            .await
+            .is_ok_and(|response| response.status().is_success())
+    }
+
+    fn learn_from_failure(&self, failure: &Failure) {
+        if failure.kind != ErrorKind::Overflow {
+            return;
+        }
+        let Some(fit) = crate::config::learned::parse_fit(&failure.message) else {
+            return;
+        };
+        let Some(fits) = fit.fits else {
+            return;
+        };
+        let key = self
+            .model
+            .key_number
+            .or_else(|| (!self.keys().is_empty()).then(|| self.keys().current_number()));
+        crate::config::learned::remember_key(&self.model.alias, key, fits, fit.memory_fit);
+    }
+
+    fn keys(&self) -> &KeyRing {
+        self.model
+            .keys
+            .as_ref()
+            .expect("Client::new always gives the model a key ring")
     }
 
     pub fn with_surface(mut self, surface: Surface) -> Self {
@@ -355,11 +467,14 @@ impl Client {
         if self.model.alias.is_empty() {
             bail!("no model is configured yet; type /provider to add one, then /model picks it");
         }
-        if self.model.plan.is_none() && self.model.api_key.is_empty() {
+        if self.model.plan.is_none() && self.model.key().is_empty() {
             bail!(
                 "model `{}` has no API key yet; type /provider to add one, or run `killi login` for a subscription",
                 self.model.alias
             );
+        }
+        if self.model.plan.is_none() {
+            self.keys().rotate_if_needed();
         }
         let mut prepared = self.prepare_with(
             messages,
@@ -368,6 +483,8 @@ impl Client {
             RequestCapabilities::default(),
             text_only,
         )?;
+        let mut sent_key = self.keys().current_index();
+        let mut switches = 0;
         let mut attempt = 1;
         let mut renewed = false;
         let mut retried_signature = false;
@@ -384,8 +501,7 @@ impl Client {
                     on_delta,
                 )
                 .await;
-            waited += slept;
-
+            waited = waited.saturating_add(slept);
             let pace = self.pace.turn();
             if !pace.is_zero() {
                 on_delta(Delta::Retry {
@@ -403,7 +519,7 @@ impl Client {
                 Err(failure) => failure,
             };
             if !retried_signature
-                && attempt < HARD_ATTEMPTS
+                && attempt < self.attempts.hard()
                 && self.model.protocol == Protocol::Anthropic
                 && failure.status == Some(400)
                 && failure
@@ -425,7 +541,7 @@ impl Client {
                 continue;
             }
             if !retried_projection
-                && attempt < HARD_ATTEMPTS
+                && attempt < self.attempts.hard()
                 && failure.pre_stream
                 && failure.kind == ErrorKind::Invalid
                 && matches!(failure.status, Some(400 | 422))
@@ -439,6 +555,7 @@ impl Client {
             {
                 retried_projection = true;
                 prepared = projected;
+                sent_key = self.keys().current_index();
                 on_delta(Delta::Retry {
                     attempt,
                     wait: Duration::ZERO,
@@ -447,13 +564,40 @@ impl Client {
                 attempt += 1;
                 continue;
             }
+            if self.switch_key(
+                &failure,
+                attempt,
+                &mut switches,
+                &mut sent_key,
+                messages,
+                tools,
+                cache_key,
+                text_only,
+                &mut prepared,
+                on_delta,
+            ) {
+                continue;
+            }
+            if matches!(failure.kind, ErrorKind::RateLimited | ErrorKind::Quota)
+                && self
+                    .keys()
+                    .shortest_rest()
+                    .is_some_and(|rest| rest >= Duration::from_secs(120))
+            {
+                on_delta(Delta::Notice(format!(
+                    "{}: all keys are resting for a while; switching to the spare model.",
+                    self.model.provider
+                )));
+                failure.max_attempts = Some(attempt);
+            }
             if self.answered.get() && failure.kind == ErrorKind::Transport {
                 failure.max_attempts = None;
             }
+
             if !waited_peer {
                 burns += 1;
             }
-            let cap = failure.max_attempts.unwrap_or(MAX_ATTEMPTS);
+            let cap = failure.max_attempts.unwrap_or(self.attempts.max);
             let spent = if failure.max_attempts.is_some() {
                 attempt
             } else {
@@ -461,7 +605,7 @@ impl Client {
             };
             if !failure.retryable
                 || spent >= cap
-                || attempt >= HARD_ATTEMPTS
+                || attempt >= self.attempts.hard()
                 || waited >= self.wait_budget
             {
                 if failure.retryable && shares_cooldown(&failure) {
@@ -481,9 +625,13 @@ impl Client {
                 } else {
                     String::new()
                 };
+                self.learn_from_failure(&failure);
                 return Err(anyhow::Error::new(ProviderError {
                     status: failure.status,
+                    wait: failure.server_wait,
                     kind: failure.kind,
+                    needs: failure.needs,
+                    fits: failure.fits,
                     message: failure.message,
                     attempts: attempt,
                     advice,
@@ -505,6 +653,56 @@ impl Client {
             }
             attempt += 1;
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn switch_key(
+        &self,
+        failure: &Failure,
+        _attempt: u32,
+        switches: &mut usize,
+        sent_key: &mut usize,
+        messages: &[Value],
+        tools: &[Value],
+        cache_key: &str,
+        text_only: bool,
+        prepared: &mut Prepared,
+        on_delta: &mut dyn FnMut(Delta),
+    ) -> bool {
+        if self.model.plan.is_some() || *switches >= self.keys().len() {
+            return false;
+        }
+        let kind = match failure.kind {
+            ErrorKind::RateLimited => KeyFailure::RateLimited,
+            ErrorKind::Quota => KeyFailure::Quota,
+            ErrorKind::Auth if is_model_forbidden(failure) => return false,
+            ErrorKind::Auth => KeyFailure::Auth,
+            _ => return false,
+        };
+        let wait = match kind {
+            KeyFailure::RateLimited => failure.retry_after.filter(|wait| !wait.is_zero()),
+            KeyFailure::Quota if failure.status == Some(402) => Some(Duration::from_secs(3600)),
+            KeyFailure::Quota => failure.server_wait,
+            KeyFailure::Auth => None,
+        };
+
+        let Some(notice) = self.keys().failed(*sent_key, kind, wait) else {
+            return false;
+        };
+        let Ok(next) = self.prepare_with(
+            messages,
+            tools,
+            cache_key,
+            RequestCapabilities::default(),
+            text_only,
+        ) else {
+            return false;
+        };
+        *prepared = next;
+        *sent_key = self.keys().current_index();
+        *switches += 1;
+        on_delta(Delta::Notice(notice));
+        true
     }
 
     async fn wait_cooldown(
@@ -541,9 +739,22 @@ impl Client {
         renewed: &mut bool,
         on_delta: &mut dyn FnMut(Delta),
     ) -> Result<Reply, Failure> {
+        *self.stream_id.borrow_mut() = None;
+        self.streaming.set(true);
+        let result = self.attempt_inner(prepared, renewed, on_delta).await;
+        self.streaming.set(false);
+        result
+    }
+
+    async fn attempt_inner(
+        &self,
+        prepared: &Prepared,
+        renewed: &mut bool,
+        on_delta: &mut dyn FnMut(Delta),
+    ) -> Result<Reply, Failure> {
         let mut request = self.http.post(&prepared.url).body(prepared.body.clone());
         let token = match self.model.plan {
-            Some(plan) => Some(plan_token(&self.http, plan, None).await?),
+            Some(plan) => Some(plan_token(&self.http, plan, &self.model.provider, None).await?),
             None => None,
         };
         if let Some(token) = &token {
@@ -555,7 +766,10 @@ impl Client {
         for (name, value) in &self.model.headers {
             request = request.header(name.as_str(), value.as_str());
         }
-        let mut response = request.send().await.map_err(transport_failure)?;
+        let mut response = request
+            .send()
+            .await
+            .map_err(|error| transport_failure(error, self.attempts.transport))?;
         self.answered.set(true);
         let status = response.status();
         if !status.is_success() {
@@ -566,15 +780,18 @@ impl Client {
                 .filter(|_| status == StatusCode::UNAUTHORIZED && !*renewed)
             {
                 let plan = self.model.plan.expect("a token means a plan");
-                plan_token(&self.http, plan, Some(token)).await?;
+                plan_token(&self.http, plan, &self.model.provider, Some(token)).await?;
                 *renewed = true;
                 let message =
                     format!("HTTP {status}: the plan's token was turned away, so it was refreshed");
                 return Err(Failure {
                     kind: ErrorKind::Auth,
+                    needs: None,
+                    fits: None,
                     status: Some(status.as_u16()),
                     retryable: true,
                     retry_after: Some(Duration::ZERO),
+                    server_wait: Some(Duration::ZERO),
                     max_attempts: None,
                     pre_stream: true,
                     message,
@@ -602,7 +819,10 @@ impl Client {
                 .as_deref()
                 .is_some_and(|content_type| content_type != "text/event-stream")
         {
-            let body = body_excerpt(&mut response).await;
+            let body = body_text(&mut response).await;
+            if let Some(reply) = parse_non_sse_completion(&self.model, &body) {
+                return validate_reply(reply);
+            }
             let message = format!(
                 "HTTP {status}: content-type is {ct}, not an event stream: {}",
                 excerpt(&body),
@@ -626,7 +846,8 @@ impl Client {
         let mut stream = response.bytes_stream();
         let mut lines = SseLines::default();
         let mut head: Vec<u8> = Vec::new();
-        let mut saw_data = false;
+        let mut saw_event = false;
+        let mut raw: Vec<u8> = Vec::new();
         let mut done = false;
         'stream: while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| {
@@ -641,6 +862,13 @@ impl Client {
                 let take = (EXCERPT_BYTES - head.len()).min(chunk.len());
                 head.extend_from_slice(&chunk[..take]);
             }
+            if !saw_event {
+                const RAW_CAP: usize = 8 * 1024 * 1024;
+                if raw.len() < RAW_CAP {
+                    let take = (RAW_CAP - raw.len()).min(chunk.len());
+                    raw.extend_from_slice(&chunk[..take]);
+                }
+            }
             lines.push(&chunk);
             while let Some(line) = lines.next_line() {
                 let line = String::from_utf8_lossy(&line);
@@ -649,7 +877,9 @@ impl Client {
                     if data.is_empty() {
                         continue;
                     }
-                    saw_data = true;
+                    saw_event = true;
+                    raw.clear();
+                    raw.shrink_to_fit();
                     let event: Value = serde_json::from_str(data).map_err(|e| {
                         Failure::of(
                             ErrorKind::BadResponse,
@@ -658,19 +888,38 @@ impl Client {
                             format!("malformed NDJSON: {e}"),
                         )
                     })?;
+                    self.note_stream_id(&event);
                     parser.event(&event, &mut reply, on_delta)?;
                     continue;
                 }
                 let Some(data) = line.trim().strip_prefix("data:") else {
                     continue;
                 };
-                saw_data = true;
                 let data = data.trim();
                 let Some(event) = parse_sse_data(data)? else {
                     parser.done();
                     done = true;
                     break 'stream;
                 };
+                if is_non_stream_completion(&event)
+                    && let Some(full) = parse_non_sse_json(&self.model, data)
+                {
+                    saw_event = true;
+                    raw.clear();
+                    raw.shrink_to_fit();
+                    if !full.text.is_empty() {
+                        on_delta(Delta::Text(&full.text));
+                    }
+                    for call in &full.tool_calls {
+                        on_delta(Delta::Tool(&call.arguments));
+                    }
+                    reply = full;
+                    continue;
+                }
+                saw_event = true;
+                raw.clear();
+                raw.shrink_to_fit();
+                self.note_stream_id(&event);
                 parser.event(&event, &mut reply, on_delta)?;
             }
         }
@@ -685,13 +934,37 @@ impl Client {
             };
             if !ndjson && data == Some("[DONE]") {
                 parser.done();
-                (saw_data, tail_read) = (true, true);
+                tail_read = true;
             } else if let Some(Ok(event)) = data.map(serde_json::from_str::<Value>) {
-                parser.event(&event, &mut reply, on_delta)?;
-                (saw_data, tail_read) = (true, true);
+                if is_non_stream_completion(&event)
+                    && let Some(full) = parse_non_sse_json(&self.model, data.unwrap_or_default())
+                {
+                    if !full.text.is_empty() {
+                        on_delta(Delta::Text(&full.text));
+                    }
+                    for call in &full.tool_calls {
+                        on_delta(Delta::Tool(&call.arguments));
+                    }
+                    reply = full;
+                    saw_event = true;
+                    tail_read = true;
+                    raw.clear();
+                    raw.shrink_to_fit();
+                } else {
+                    parser.event(&event, &mut reply, on_delta)?;
+                    saw_event = true;
+                    tail_read = true;
+                    raw.clear();
+                    raw.shrink_to_fit();
+                }
             }
         }
-        if !saw_data {
+        if !saw_event {
+            if let Some(reply) =
+                parse_non_sse_completion(&self.model, &String::from_utf8_lossy(&raw))
+            {
+                return validate_reply(reply);
+            }
             let noted = content_type.map_or(String::new(), |content_type| {
                 format!(" (content-type {content_type})")
             });
@@ -714,6 +987,20 @@ impl Client {
     }
 }
 
+impl Client {
+    fn note_stream_id(&self, event: &Value) {
+        if let Some(id) = event["id"].as_str()
+            && !id.is_empty()
+        {
+            *self.stream_id.borrow_mut() = Some(id.to_string());
+        }
+    }
+}
+
+fn is_model_forbidden(failure: &Failure) -> bool {
+    failure.status == Some(403) && !failure.message.to_ascii_lowercase().contains("key")
+}
+
 fn shares_cooldown(failure: &Failure) -> bool {
     failure.status == Some(429) || failure.kind == ErrorKind::RateLimited
 }
@@ -732,11 +1019,58 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 async fn plan_token(
     http: &reqwest::Client,
     plan: Plan,
+    provider: &str,
     rejected: Option<&str>,
 ) -> Result<String, crate::login::TokenError> {
     match plan {
-        Plan::ChatGpt => crate::login::chatgpt::access_token(http, rejected).await,
-        Plan::Grok => crate::login::grok::access_token(http, rejected).await,
+        Plan::ChatGpt => crate::login::chatgpt::access_token_for(http, provider, rejected).await,
+        Plan::Grok => crate::login::grok::access_token_for(http, provider, rejected).await,
+    }
+}
+
+fn is_non_stream_completion(event: &Value) -> bool {
+    let Some(choice) = event.get("choices").and_then(|c| c.get(0)) else {
+        return false;
+    };
+    choice.get("message").is_some() && choice.get("delta").is_none()
+}
+
+fn parse_non_sse_completion(model: &ResolvedModel, body: &str) -> Option<Reply> {
+    let mut kept: Vec<&str> = Vec::new();
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let data = trimmed
+            .strip_prefix("data:")
+            .map(str::trim)
+            .unwrap_or(trimmed);
+        if data == "[DONE]" {
+            continue;
+        }
+        kept.push(trimmed);
+    }
+    let candidate = match kept.as_slice() {
+        [] => return None,
+        [one] => one
+            .strip_prefix("data:")
+            .map(str::trim)
+            .unwrap_or(one)
+            .to_string(),
+        _ => kept.join("\n"),
+    };
+    parse_non_sse_json(model, &candidate).or_else(|| parse_non_sse_json(model, body.trim()))
+}
+
+fn parse_non_sse_json(model: &ResolvedModel, body: &str) -> Option<Reply> {
+    let value: Value = serde_json::from_str(body.trim()).ok()?;
+    value.get("choices")?.as_array()?;
+    match model.protocol {
+        Protocol::OpenAi | Protocol::CommandCode => {
+            openai::parse_completion(&value, &model.tool_names).ok()
+        }
+        _ => None,
     }
 }
 

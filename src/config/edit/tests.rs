@@ -1,5 +1,5 @@
 #[test]
-fn swarm_settings_are_replaced_in_place_and_kept_apart() {
+fn swarm_parallel_is_replaced_in_place_and_keeps_other_agent_keys() {
     let root = crate::test_temp::TempDir::new("killi-swarm");
     let path = root.join("config.toml");
     std::fs::write(
@@ -8,30 +8,47 @@ fn swarm_settings_are_replaced_in_place_and_kept_apart() {
     )
     .unwrap();
 
-    super::set_swarm(&path, false).unwrap();
-    let text = std::fs::read_to_string(&path).unwrap();
-    assert!(text.contains("# my config"), "{text}");
-    assert!(text.contains("swarm = false"), "{text}");
-    assert!(text.contains("peers = false # keep"), "{text}");
-    let config: super::Config = toml::from_str(&text).unwrap();
-    assert_eq!(config.agent.swarm, Some(false));
-
     super::set_swarm_parallel(&path, 16).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     let config: super::Config = toml::from_str(&text).unwrap();
     assert_eq!(config.agent.swarm_parallel, Some(16));
-    assert_eq!(config.agent.swarm, Some(false), "swarm stays as it was");
+    assert!(text.contains("swarm = true"), "swarm stays as it was");
+    assert!(text.contains("# my config"), "{text}");
+    assert!(text.contains("peers = false # keep"), "{text}");
 
-    super::set_swarm(&path, true).unwrap();
+    super::set_swarm_parallel(&path, 0).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
-    assert!(text.contains("swarm_parallel = 16"), "{text}");
-    assert!(text.contains("swarm = true"), "{text}");
+    assert!(!text.contains("swarm_parallel"), "{text}");
+}
+
+#[test]
+fn plan_mode_is_replaced_in_place_without_touching_other_agent_keys() {
+    let root = crate::test_temp::TempDir::new("killi-plan-mode");
+    let path = root.join("config.toml");
+    std::fs::write(
+        &path,
+        "# my config\n\n[agent]\nswarm = false # keep\nplan_mode = false\n",
+    )
+    .unwrap();
+
+    super::set_plan_mode(&path, true).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("# my config"), "{text}");
+    assert!(text.contains("plan_mode = true"), "{text}");
+    assert!(!text.contains("plan_mode = false"), "{text}");
+    assert!(text.contains("swarm = false # keep"), "{text}");
+    let config: super::Config = toml::from_str(&text).unwrap();
+    assert!(config.agent.plan_mode_on());
+
+    super::set_plan_mode(&path, false).unwrap();
+    let config: super::Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert!(!config.agent.plan_mode_on());
 
     let bare = root.join("bare.toml");
     std::fs::write(&bare, "default_model = \"test/model\"\n").unwrap();
-    super::set_swarm(&bare, false).unwrap();
+    super::set_plan_mode(&bare, true).unwrap();
     let text = std::fs::read_to_string(&bare).unwrap();
-    assert!(text.contains("[agent]\nswarm = false"), "{text}");
+    assert!(text.contains("[agent]\nplan_mode = true"), "{text}");
 }
 
 #[test]
@@ -325,6 +342,62 @@ fn picking_an_effort_rewrites_the_models_default_effort_line() {
 }
 
 #[test]
+fn provider_keys_are_added_and_removed_without_losing_comments_or_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = crate::test_temp::TempDir::new("killi-provider-keys");
+    let path = root.join("config.toml");
+    std::fs::write(
+        &path,
+        "# my config\n[providers.p]  # mine\ntype = \"openai\"\napi_key = \"first\"\n# keep this\n\n[providers.q]\ntype = \"openai\"\napi_key = \"other\"\n",
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+    permissions.set_mode(0o644);
+    std::fs::set_permissions(&path, permissions).unwrap();
+
+    assert!(super::add_provider_key(&path, "p", "second-key").unwrap());
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("# my config") && text.contains("# mine") && text.contains("# keep this")
+    );
+    assert!(text.contains("api_keys = [\"second-key\"]"), "{text}");
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let config: super::Config = toml::from_str(&text).unwrap();
+    assert_eq!(config.providers["p"].api_keys, ["second-key"]);
+
+    assert!(super::add_provider_key(&path, "p", "third-key").unwrap());
+    assert!(
+        !super::add_provider_key(&path, "p", "third-key").unwrap(),
+        "no duplicate"
+    );
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("api_keys = [\"second-key\", \"third-key\"]"),
+        "{text}"
+    );
+
+    super::remove_provider_key_at(&path, "p", 0).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("api_keys = [\"third-key\"]"), "{text}");
+    assert!(!text.contains("second-key"));
+    assert!(text.contains("# keep this"));
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let config: super::Config = toml::from_str(&text).unwrap();
+    assert_eq!(config.providers["p"].api_keys, ["third-key"]);
+    assert_eq!(config.providers["p"].api_key.as_deref(), Some("first"));
+    assert_eq!(config.providers["q"].api_key.as_deref(), Some("other"));
+
+    assert!(super::remove_provider_key_at(&path, "p", 5).is_err());
+}
+
+#[test]
 fn an_advisor_model_is_written_beside_the_backup_and_removed_with_its_model() {
     let root = crate::test_temp::TempDir::new("killi-advisor-model");
     let path = root.join("config.toml");
@@ -347,4 +420,26 @@ fn an_advisor_model_is_written_beside_the_backup_and_removed_with_its_model() {
     );
     assert_eq!(config.backup_model.as_deref(), Some("go/kept"));
     assert!(text.contains("# my config"), "{text}");
+}
+
+#[test]
+fn the_work_folder_is_written_replaced_and_removed() {
+    let root = crate::test_temp::TempDir::new("killi-edit-work");
+    let path = root.join("config.toml");
+    std::fs::write(&path, "# mine\n\n[agent]\npeers = false\n").unwrap();
+
+    super::set_work_folder(&path, Some("~/Work")).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("[work]\nfolder = \"~/Work\""), "{text}");
+    assert!(text.contains("peers = false"), "{text}");
+    assert!(text.contains("# mine"), "{text}");
+
+    super::set_work_folder(&path, Some("")).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("folder = \"\""), "{text}");
+
+    super::set_work_folder(&path, None).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("folder"), "{text}");
+    assert!(text.contains("peers = false"), "{text}");
 }

@@ -52,7 +52,8 @@ struct Attach {
 
 impl Launch {
     pub fn spawn(&self) -> Result<Child> {
-        Command::new(&self.command)
+        let mut command = Command::new(&self.command);
+        command
             .args(&self.args)
             .envs(&self.env)
             .current_dir(&self.cwd)
@@ -60,7 +61,11 @@ impl Launch {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .own_session()
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        if let Some(tmp) = crate::tools::tmp_folder::prepare(&self.cwd) {
+            command.env("TMPDIR", tmp);
+        }
+        command
             .spawn()
             .with_context(|| format!("could not start {}", self.command))
     }

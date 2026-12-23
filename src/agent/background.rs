@@ -15,7 +15,9 @@ pub(super) use launch::moved_note;
 
 pub type BgFuture = Pin<Box<dyn Future<Output = u32>>>;
 
-pub const MAX_BACKGROUND: usize = 4;
+pub fn max_background() -> usize {
+    crate::limits::count(crate::limits::get().background_agents).min(Semaphore::MAX_PERMITS)
+}
 
 const POLL: Duration = Duration::from_millis(100);
 
@@ -89,7 +91,7 @@ impl Default for Background {
         Self {
             tasks: BTreeMap::new(),
             spawn: None,
-            slots: Arc::new(Semaphore::new(MAX_BACKGROUND)),
+            slots: Arc::new(Semaphore::new(max_background())),
             main_busy: false,
         }
     }
@@ -117,7 +119,7 @@ impl Background {
 
     pub fn clear(&mut self) {
         self.tasks.clear();
-        self.slots = Arc::new(Semaphore::new(MAX_BACKGROUND));
+        self.slots = Arc::new(Semaphore::new(max_background()));
     }
 
     #[cfg(test)]

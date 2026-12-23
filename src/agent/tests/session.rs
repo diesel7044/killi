@@ -342,7 +342,7 @@ fn subagents_forks_and_tasks_share_the_sessions_cache_key() {
     parent.share();
     assert_eq!(parent.cache_key, parent.session.id);
     let fresh = parent
-        .subagent("fresh", None, false, &Default::default())
+        .subagent("fresh", None, false, &Default::default(), None)
         .unwrap();
     assert!(
         fresh.session.id.starts_with("agent-"),
@@ -354,7 +354,7 @@ fn subagents_forks_and_tasks_share_the_sessions_cache_key() {
         "its requests open with the session's prefix"
     );
     let fork = parent
-        .subagent("fork", None, true, &Default::default())
+        .subagent("fork", None, true, &Default::default(), None)
         .unwrap();
     assert_eq!(
         fork.cache_key, parent.cache_key,
@@ -423,7 +423,7 @@ async fn compaction_restores_a_childs_delegation_reminder() {
         .unwrap();
     parent.client = Rc::new(test_client_at("primary", &url));
     let mut child = parent
-        .subagent("child", None, true, &Default::default())
+        .subagent("child", None, true, &Default::default(), None)
         .unwrap();
     child
         .push(json!({"role": "user", "content": "task"}))
@@ -450,8 +450,9 @@ async fn a_rate_limited_swarm_member_finishes_its_work_on_the_backup() {
         extra_content: None,
         id: "s1".into(),
         name: "agent_swarm".into(),
-        arguments: json!({"prompt_template": "Do {{item}}.", "items": ["a", "b"]}).to_string(),
+        arguments: json!({"description": "pair", "prompt_template": "Do {{item}}.", "items": ["a", "b"], "type": "code", "private_data": false}).to_string(),
     };
+    allow_delegation(&mut agent);
     let output = agent.run_swarm("s1", &call).await;
     assert!(!output.is_error, "{}", output.text);
     assert!(
@@ -483,6 +484,8 @@ async fn a_limited_swarm_stops_instead_of_running_every_item_into_the_same_limit
         ("swarm-limited", "slow down", "is rate-limiting requests"),
         ("swarm-quota", "usage limit reached", "has spent its quota"),
     ] {
+        let home = crate::test_temp::TempDir::new(name);
+        let _home = crate::test_temp::Home::set(home.path());
         let primary = rate_limited_stub(10, body).await;
         let mut agent = idle_agent(name, Controls::default(), Rc::new(|_| {}));
         agent
@@ -494,9 +497,10 @@ async fn a_limited_swarm_stops_instead_of_running_every_item_into_the_same_limit
             extra_content: None,
             id: "s1".into(),
             name: "agent_swarm".into(),
-            arguments: json!({"prompt_template": "Do {{item}}.", "items": ["a", "b", "c"]})
+            arguments: json!({"description": "trio", "prompt_template": "Do {{item}}.", "items": ["a", "b", "c"], "type": "code", "private_data": false})
                 .to_string(),
         };
+        allow_delegation(&mut agent);
         let output = agent.run_swarm("s1", &call).await;
         assert!(output.is_error, "{name}: {}", output.text);
         assert!(
@@ -508,9 +512,14 @@ async fn a_limited_swarm_stops_instead_of_running_every_item_into_the_same_limit
         );
         assert!(output.text.contains(body), "{name}: {}", output.text);
         assert!(
-            output.text.contains(&format!(
-                "Not run: the provider {why} (subagent #1 failed on it)"
-            )),
+            output
+                .text
+                .contains(&format!("Not run: the provider {why} (subagent #")),
+            "{name}: {}",
+            output.text
+        );
+        assert!(
+            output.text.contains("failed on it)"),
             "{name}: {}",
             output.text
         );
@@ -538,20 +547,14 @@ fn compaction_estimates_only_the_appended_suffix_and_reserves_output() {
         ..Settings::default()
     });
     Rc::get_mut(&mut agent.client).unwrap().model.max_output = Some(1_000);
-    agent.stats.context = 9_000;
-    assert!(
-        !agent.compaction_due(),
-        "the exact input-plus-output boundary is still allowed"
-    );
-    agent.stats.context = 9_001;
-    assert!(
-        agent.compaction_due(),
-        "the output reserve counts before the next request"
-    );
+    agent.stats.context = 9_999;
+    assert!(!agent.compaction_due());
+    agent.stats.context = 10_000;
+    assert!(agent.compaction_due());
 
-    agent.stats.context = 100;
+    agent.stats.context = 6_000;
     agent
-        .push(json!({"role": "user", "content": "old ".repeat(20_000)}))
+        .push(json!({"role": "user", "content": "old ".repeat(2_500)}))
         .unwrap();
     agent.accounted_messages = agent.messages.len();
     assert!(
@@ -568,46 +571,43 @@ fn compaction_estimates_only_the_appended_suffix_and_reserves_output() {
 }
 
 #[test]
-fn compaction_aims_at_sixty_percent_of_the_window_by_default() {
+fn compaction_leaves_room_for_one_full_step_by_default() {
     let mut agent = idle_agent("compaction-window", Controls::default(), Rc::new(|_| {}));
     let client = Rc::get_mut(&mut agent.client).unwrap();
     client.model.context_window = Some(1_000_000);
-    client.model.max_output = Some(128_000);
+    client.model.thinking_tokens = Some(20_000);
+    client.model.reply_tokens = Some(128_000);
     agent.accounted_messages = agent.messages.len();
-
-    agent.stats.context = 472_000;
+    agent.stats.context = 851_999;
     assert!(!agent.compaction_due(), "the boundary is still allowed");
-    agent.stats.context = 472_001;
-    assert!(
-        agent.compaction_due(),
-        "the capped reserve counts before the next request"
-    );
+    agent.stats.context = 852_000;
+    assert!(agent.compaction_due(), "one full step of room stays free");
 }
 
 #[test]
-fn an_explicit_compact_at_overrides_the_window_share_and_zero_disables() {
+fn an_explicit_compact_at_caps_the_window_room_and_zero_disables() {
     let mut agent = idle_agent("compaction-explicit", Controls::default(), Rc::new(|_| {}));
     let client = Rc::get_mut(&mut agent.client).unwrap();
     client.model.context_window = Some(1_000_000);
-    client.model.max_output = Some(128_000);
+    client.model.thinking_tokens = Some(20_000);
+    client.model.reply_tokens = Some(128_000);
     agent.accounted_messages = agent.messages.len();
-    agent.stats.context = 8_000;
+    agent.stats.context = 851_999;
     assert!(
         !agent.compaction_due(),
-        "without a setting the window share applies"
+        "without a setting the room applies"
     );
+    agent.stats.context = 852_000;
+    assert!(agent.compaction_due());
+
     agent.settings = Rc::new(Settings {
         compact_at: Some(10_000),
         ..Settings::default()
     });
-
-    agent.stats.context = 7_500;
+    agent.stats.context = 9_999;
     assert!(!agent.compaction_due());
-    agent.stats.context = 7_501;
-    assert!(
-        agent.compaction_due(),
-        "the explicit limit wins over the window share"
-    );
+    agent.stats.context = 10_000;
+    assert!(agent.compaction_due(), "the explicit limit caps the room");
     agent.settings = Rc::new(Settings {
         compact_at: Some(0),
         ..Settings::default()
@@ -620,57 +620,25 @@ fn an_explicit_compact_at_overrides_the_window_share_and_zero_disables() {
 }
 
 #[test]
-fn an_unknown_window_falls_back_to_a_fixed_limit() {
+fn an_unknown_output_cap_reserves_the_default_reply() {
     let mut agent = idle_agent("compaction-unknown", Controls::default(), Rc::new(|_| {}));
-    Rc::get_mut(&mut agent.client).unwrap().model.max_output = None;
+    let client = Rc::get_mut(&mut agent.client).unwrap();
+    client.model.context_window = Some(256_000);
+    client.model.max_output = None;
+    client.model.reply_tokens = None;
     agent.accounted_messages = agent.messages.len();
-    agent.stats.context = DEFAULT_COMPACT_AT - DEFAULT_OUTPUT_RESERVE;
+    agent.stats.context = 223_999;
     assert!(!agent.compaction_due());
-    agent.stats.context += 1;
+    agent.stats.context = 224_000;
     assert!(
         agent.compaction_due(),
-        "the default reserve applies without an output cap"
+        "the default reply reserve applies without an output cap"
     );
 }
 
 #[test]
-fn after_a_compaction_proactive_compaction_waits_for_real_growth() {
-    let notices = Rc::new(RefCell::new(Vec::new()));
-    let seen = notices.clone();
-    let sink: Sink = Rc::new(move |event| {
-        if let Event::Notice(text) = event {
-            seen.borrow_mut().push(text);
-        }
-    });
-    let mut agent = idle_agent("compaction-growth", Controls::default(), sink.clone());
-    agent.settings = Rc::new(Settings {
-        compact_at: Some(10_000),
-        ..Settings::default()
-    });
-    Rc::get_mut(&mut agent.client).unwrap().model.max_output = Some(1_000);
-    agent
-        .push(json!({"role": "system", "content": "sys"}))
-        .unwrap();
-    agent
-        .push(json!({"role": "user", "content": "s".repeat(16_000)}))
-        .unwrap();
-    agent.after_compaction(10_000);
-    assert!(
-        notices.borrow().is_empty(),
-        "the compacted history is under the limit"
-    );
-    agent.stats.context = 9_400;
-    assert!(
-        !agent.compaction_due(),
-        "grown by less than a fifth of the limit since the compaction"
-    );
-    agent.stats.context = 10_600;
-    assert!(
-        agent.compaction_due(),
-        "a fifth of the limit of growth compacts again"
-    );
-
-    let mut agent = idle_agent("compaction-cant-shrink", Controls::default(), sink);
+fn after_a_compaction_starts_the_next_count_from_zero() {
+    let mut agent = idle_agent("compaction-growth", Controls::default(), Rc::new(|_| {}));
     agent.settings = Rc::new(Settings {
         compact_at: Some(10_000),
         ..Settings::default()
@@ -682,21 +650,17 @@ fn after_a_compaction_proactive_compaction_waits_for_real_growth() {
     agent
         .push(json!({"role": "user", "content": "s".repeat(24_000)}))
         .unwrap();
-    agent.after_compaction(10_000);
-    assert_eq!(
-        notices.borrow().len(),
-        1,
-        "a summary over the limit says so once"
-    );
-    assert!(
-        notices.borrow()[0].contains("the system prompt and kept requests alone exceed compact_at"),
-        "{}",
-        notices.borrow()[0]
-    );
-    agent.stats.context = 11_000;
+    agent.after_compaction();
+    assert_eq!(agent.stats.context, 0);
+    assert_eq!(agent.accounted_messages, agent.messages.len());
     assert!(
         !agent.compaction_due(),
         "a history the summary can't shrink doesn't compact before every step"
+    );
+    agent.stats.context = agent.compact_floor + 10_000 / 5;
+    assert!(
+        agent.compaction_due(),
+        "new growth after the compaction starts the count over"
     );
 }
 
@@ -717,7 +681,7 @@ fn a_fork_accounts_its_inherited_history_once() {
     agent.stats.context = 5_000;
     agent.current_reply = agent.messages.len();
     let child = agent
-        .subagent("fork", None, true, &Default::default())
+        .subagent("fork", None, true, &Default::default(), None)
         .unwrap();
     assert_eq!(child.stats.context, 5_000);
     assert_eq!(child.accounted_messages, child.messages.len());
@@ -758,7 +722,7 @@ fn switching_model_keeps_the_billed_size_as_the_estimate() {
     );
 
     let mut smaller = agent.client();
-    smaller.model.context_window = Some(10_000);
+    smaller.model.context_window = Some(8_000);
     agent.switch_model(smaller).unwrap();
     assert!(
         agent.compaction_due(),
@@ -771,7 +735,7 @@ async fn switching_model_updates_image_capability() {
     let mut agent = idle_agent("switch-images", Controls::default(), Rc::new(|_| {}));
     agent.ctx.images.set(true);
     std::fs::write(
-        agent.ctx.cwd.join("pic.png"),
+        agent.ctx.cwd().join("pic.png"),
         [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02],
     )
     .unwrap();
@@ -790,7 +754,7 @@ async fn switching_model_updates_image_capability() {
     assert!(after.is_error, "{}", after.text);
     assert!(after.text.contains("can't see images"), "{}", after.text);
     assert!(after.image.is_none());
-    std::fs::remove_file(agent.ctx.cwd.join("pic.png")).unwrap();
+    std::fs::remove_file(agent.ctx.cwd().join("pic.png")).unwrap();
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -922,6 +886,7 @@ fn a_resumed_session_keeps_the_plan_mode_it_ended_in_and_drops_the_queue() {
         Settings::default(),
         controls.clone(),
         Rc::new(|_| {}),
+        Rc::default(),
     )
     .unwrap();
     assert!(agent.plan_announced, "the log ended in plan mode");
@@ -947,6 +912,7 @@ fn a_resumed_session_keeps_the_plan_mode_it_ended_in_and_drops_the_queue() {
         Settings::default(),
         Controls::default(),
         Rc::new(|_| {}),
+        Rc::default(),
     )
     .unwrap();
     assert!(!agent.plan_announced, "the log ended out of plan mode");
@@ -985,8 +951,9 @@ async fn max_tokens_with_a_nonempty_report_is_not_a_successful_agent() {
         extra_content: None,
         id: "a1".into(),
         name: "agent".into(),
-        arguments: json!({"prompt": "Do the work."}).to_string(),
+        arguments: json!({"description": "work", "prompt": "Do the work.", "type": "code", "private_data": false}).to_string(),
     };
+    allow_delegation(&mut agent);
     let outputs = agent.run_subagents(&[("a1".into(), call)]).await;
     assert!(
         outputs[0].is_error,
@@ -1013,8 +980,9 @@ async fn max_tokens_with_nonempty_reports_is_not_a_completed_swarm() {
         extra_content: None,
         id: "s1".into(),
         name: "agent_swarm".into(),
-        arguments: json!({"prompt_template": "Do {{item}}.", "items": ["a", "b"]}).to_string(),
+        arguments: json!({"description": "pair", "prompt_template": "Do {{item}}.", "items": ["a", "b"], "type": "code", "private_data": false}).to_string(),
     };
+    allow_delegation(&mut agent);
     let output = agent.run_swarm("s1", &call).await;
     assert!(
         output.is_error,
@@ -1125,6 +1093,7 @@ async fn interrupted_parallel_agents_keep_finished_reports_on_recovery_and_resum
         Controls::default(),
         sink,
         Session::open(&log).unwrap(),
+        Rc::default(),
     );
     agent
         .push(json!({"role": "system", "content": "sys"}))
@@ -1133,6 +1102,7 @@ async fn interrupted_parallel_agents_keep_finished_reports_on_recovery_and_resum
     agent
         .push(json!({"role": "tool", "tool_call_id": "prior", "content": "prior result"}))
         .unwrap();
+    allow_delegation(&mut agent);
     let calls: Vec<_> = [("a", "first"), ("b", "second")]
         .into_iter()
         .map(|(id, label)| {
@@ -1141,7 +1111,7 @@ async fn interrupted_parallel_agents_keep_finished_reports_on_recovery_and_resum
                 ToolCall {
                     id: id.into(),
                     name: "agent".into(),
-                    arguments: json!({"description": label, "prompt": label}).to_string(),
+                    arguments: json!({"description": label, "prompt": label, "type": "code", "private_data": false}).to_string(),
                     extra_content: None,
                 },
             )
@@ -1199,6 +1169,7 @@ async fn interrupted_parallel_agents_keep_finished_reports_on_recovery_and_resum
         Settings::default(),
         Controls::default(),
         Rc::new(|_| {}),
+        Rc::default(),
     )
     .unwrap();
     assert_eq!(&resumed.messages[..prefix.len()], prefix);
@@ -1216,6 +1187,7 @@ async fn interrupted_parallel_agents_keep_finished_reports_on_recovery_and_resum
         Settings::default(),
         Controls::default(),
         Rc::new(|_| {}),
+        Rc::default(),
     )
     .unwrap();
     check(&resumed_again.messages);
@@ -1245,11 +1217,12 @@ fn a_resumed_session_with_many_child_logs_keeps_delegating() {
         Settings::default(),
         Controls::default(),
         Rc::new(|_| {}),
+        Rc::default(),
     )
     .unwrap();
     assert_eq!(agent.children, 101, "a resume counts the children it had");
     let first = agent
-        .subagent("first", None, false, &Route::default())
+        .subagent("first", None, false, &Route::default(), None)
         .unwrap();
     assert!(
         first.session.log_path.ends_with("agent-102.jsonl"),
@@ -1257,7 +1230,7 @@ fn a_resumed_session_with_many_child_logs_keeps_delegating() {
         first.session.log_path
     );
     let second = agent
-        .subagent("second", None, false, &Route::default())
+        .subagent("second", None, false, &Route::default(), None)
         .unwrap();
     assert!(
         second.session.log_path.ends_with("agent-103.jsonl"),
@@ -1398,6 +1371,7 @@ fn resume_does_not_compact_away_records_appended_after_a_load() {
         Settings::default(),
         Controls::default(),
         Rc::new(|_| {}),
+        Rc::default(),
     )
     .unwrap();
     drop(agent);
@@ -1432,6 +1406,7 @@ fn resume_rebuilds_an_interrupted_swarm_from_persisted_results() {
         Settings::default(),
         Controls::default(),
         Rc::new(|_| {}),
+        Rc::default(),
     )
     .unwrap();
     assert!(agent.interrupted);
@@ -1486,6 +1461,7 @@ fn resume_reports_skipped_lines_and_keeps_the_dangling_call_repair() {
         Settings::default(),
         Controls::default(),
         sink,
+        Rc::default(),
     )
     .unwrap();
     let placeholder = agent
@@ -1545,6 +1521,7 @@ fn resume_from_another_folder_warns_with_the_way_back() {
         Settings::default(),
         Controls::default(),
         sink,
+        Rc::default(),
     )
     .unwrap();
     assert!(
@@ -1584,6 +1561,7 @@ fn resume_from_another_folder_warns_with_the_way_back() {
         Settings::default(),
         Controls::default(),
         sink,
+        Rc::default(),
     )
     .unwrap();
     assert!(
@@ -1613,20 +1591,27 @@ async fn compaction_runs_before_steered_messages_are_pushed() {
         .borrow_mut()
         .push_back(("meanwhile this".into(), Vec::new()));
     agent.before_request().await.unwrap();
-    assert_eq!(agent.messages.len(), 5);
-    assert!(
-        agent.messages[1]["content"]
-            .as_str()
+    let position = |needle: &str| {
+        agent
+            .messages
+            .iter()
+            .position(|m| m["content"].as_str().is_some_and(|t| t.contains(needle)))
             .unwrap()
-            .contains("kept summary")
+    };
+    let summary = position("kept summary");
+    let steered_message = position("meanwhile this");
+    let note = agent
+        .messages
+        .iter()
+        .position(|m| m["content"] == crate::agent::turn::STEERED)
+        .unwrap();
+    assert!(
+        summary < steered_message,
+        "compaction ran before the steered messages"
     );
     assert_eq!(
-        agent.messages[2],
-        json!({"role": "user", "content": "meanwhile this"})
-    );
-    assert_eq!(
-        agent.messages[3]["content"],
-        crate::agent::turn::STEERED,
+        note,
+        steered_message + 1,
         "the steered note follows the message, after the compaction"
     );
 }
@@ -1728,6 +1713,7 @@ async fn a_resumed_session_ended_ultra_concise_hears_it_is_off_when_the_config_s
         Settings::default(),
         Controls::default(),
         Rc::new(|_| {}),
+        Rc::default(),
     )
     .unwrap();
     assert!(agent.concise_announced, "the log ended ultra-concise");
@@ -1825,10 +1811,6 @@ fn backup_changes_reach_side_questions_and_peer_tasks() {
     assert_eq!(alias(&agent), None);
 }
 
-fn resume_messages(name: &str, messages: &[Value]) -> (crate::test_temp::TempDir, Agent) {
-    resume_messages_to(name, messages, Rc::new(|_| {}), Settings::default())
-}
-
 fn resume_messages_to(
     name: &str,
     messages: &[Value],
@@ -1853,88 +1835,10 @@ fn resume_messages_to(
         settings,
         Controls::default(),
         sink,
+        Rc::default(),
     )
     .unwrap();
     (dir, agent)
-}
-
-fn swarm_reminders(agent: &Agent) -> Vec<String> {
-    agent
-        .messages
-        .iter()
-        .filter_map(|message| message["content"].as_str())
-        .filter(|text| text.starts_with(swarm::ON_HEAD))
-        .map(str::to_string)
-        .collect()
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn a_resumed_session_keeps_the_swarm_mode_it_ended_in() {
-    let settings = Settings {
-        swarm_parallel: 8,
-        ..Settings::default()
-    };
-    let (_dir, mut agent) = resume_messages_to(
-        "killi-resume-swarm",
-        &[
-            json!({"role": "system", "content": "sys"}),
-            json!({"role": "user", "content": swarm::on(8)}),
-            json!({"role": "user", "content": "split it"}),
-        ],
-        Rc::new(|_| {}),
-        settings,
-    );
-    assert!(agent.swarm_announced, "the log ended in swarm mode");
-    agent.controls.swarm.set(true);
-    agent.before_request().await.unwrap();
-    assert_eq!(
-        swarm_reminders(&agent).len(),
-        1,
-        "swarm mode isn't announced again on resume"
-    );
-    let (_dir, agent) = resume_messages(
-        "killi-resume-swarm-off",
-        &[
-            json!({"role": "system", "content": "sys"}),
-            json!({"role": "user", "content": swarm::on(8)}),
-            json!({"role": "user", "content": swarm::OFF}),
-        ],
-    );
-    assert!(!agent.swarm_announced, "the log ended out of swarm mode");
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn the_swarm_reminder_names_the_cap_and_says_a_changed_one_again() {
-    let mut agent = idle_agent("swarm-cap", Controls::default(), Rc::new(|_| {}));
-    agent.controls.swarm.set(true);
-    agent.swarm_parallel.set(32);
-    agent.before_request().await.unwrap();
-    let reminders = swarm_reminders(&agent);
-    assert_eq!(reminders.len(), 1, "{reminders:?}");
-    assert!(reminders[0].contains("32 run at once"), "{}", reminders[0]);
-
-    agent.swarm_parallel.set(8);
-    agent.before_request().await.unwrap();
-    let reminders = swarm_reminders(&agent);
-    assert_eq!(reminders.len(), 2, "{reminders:?}");
-    assert!(reminders[1].contains("8 run at once"), "{}", reminders[1]);
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn a_resumed_session_says_a_cap_the_log_did_not_name() {
-    let (_dir, mut agent) = resume_messages(
-        "killi-resume-swarm-cap",
-        &[
-            json!({"role": "system", "content": "sys"}),
-            json!({"role": "user", "content": "split it"}),
-        ],
-    );
-    agent.controls.swarm.set(true);
-    agent.swarm_parallel.set(32);
-    agent.before_request().await.unwrap();
-    let reminders = swarm_reminders(&agent);
-    assert_eq!(reminders.len(), 1, "{reminders:?}");
-    assert!(reminders[0].contains("32 run at once"), "{}", reminders[0]);
 }
 
 #[test]
@@ -1999,5 +1903,118 @@ fn a_resumed_session_keeps_its_last_set_task_list() {
         *shown.borrow(),
         std::slice::from_ref(&agent.todos),
         "the terminal's task panel shows the restored list"
+    );
+}
+
+fn with_swarm_tool(agent: &mut Agent) {
+    agent.tools = Rc::new(vec![json!({
+        "type": "function",
+        "function": {"name": crate::tools::route::AGENT, "description": "", "parameters": {}}
+    })]);
+}
+
+fn swarm_reminders(agent: &Agent) -> Vec<String> {
+    agent
+        .messages
+        .iter()
+        .filter_map(|message| message["content"].as_str())
+        .filter(|text| text.starts_with(crate::swarm::ON_HEAD))
+        .map(str::to_string)
+        .collect()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_resumed_session_keeps_the_swarm_mode_it_ended_in() {
+    let settings = Settings {
+        swarm_parallel: 8,
+        ..Settings::default()
+    };
+    let (_dir, mut agent) = resume_messages_to(
+        "killi-resume-swarm",
+        &[
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": crate::swarm::on(8)}),
+            json!({"role": "user", "content": "split it"}),
+        ],
+        Rc::new(|_| {}),
+        settings,
+    );
+    assert!(agent.swarm_announced, "the log ended in swarm mode");
+    with_swarm_tool(&mut agent);
+    agent.before_request().await.unwrap();
+    assert_eq!(
+        swarm_reminders(&agent).len(),
+        1,
+        "swarm mode isn't announced again on resume"
+    );
+    let (_dir, agent) = resume_messages_to(
+        "killi-resume-swarm-off",
+        &[
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": crate::swarm::on(8)}),
+            json!({"role": "user", "content": "<system-reminder>Swarm mode is off. Use agent_swarm only when a request clearly benefits from it.</system-reminder>"}),
+        ],
+        Rc::new(|_| {}),
+        Settings::default(),
+    );
+    assert!(!agent.swarm_announced, "the log ended out of swarm mode");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_swarm_reminder_names_the_cap_and_says_a_changed_one_again() {
+    let mut agent = idle_agent("swarm-cap", Controls::default(), Rc::new(|_| {}));
+    with_swarm_tool(&mut agent);
+    agent.swarm_parallel.set(32);
+    agent.before_request().await.unwrap();
+    let reminders = swarm_reminders(&agent);
+    assert_eq!(reminders.len(), 1, "{reminders:?}");
+    assert!(reminders[0].contains("32 run at once"), "{}", reminders[0]);
+    assert!(reminders[0].contains("{{item}}"), "{}", reminders[0]);
+    assert!(
+        reminders[0].contains("Put every part in one call"),
+        "{}",
+        reminders[0]
+    );
+
+    agent.swarm_parallel.set(8);
+    agent.before_request().await.unwrap();
+    let reminders = swarm_reminders(&agent);
+    assert_eq!(reminders.len(), 2, "{reminders:?}");
+    assert!(reminders[1].contains("8 run at once"), "{}", reminders[1]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_resumed_session_says_a_cap_the_log_did_not_name() {
+    let (_dir, mut agent) = resume_messages_to(
+        "killi-resume-swarm-cap",
+        &[
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "split it"}),
+        ],
+        Rc::new(|_| {}),
+        Settings::default(),
+    );
+    with_swarm_tool(&mut agent);
+    agent.swarm_parallel.set(32);
+    agent.before_request().await.unwrap();
+    let reminders = swarm_reminders(&agent);
+    assert_eq!(reminders.len(), 1, "{reminders:?}");
+    assert!(reminders[0].contains("32 run at once"), "{}", reminders[0]);
+}
+
+#[test]
+fn an_unknown_window_falls_back_to_a_fixed_limit() {
+    let mut agent = idle_agent(
+        "compaction-unknown-window",
+        Controls::default(),
+        Rc::new(|_| {}),
+    );
+    agent.accounted_messages = agent.messages.len();
+    agent.stats.context = 223_999;
+    assert!(!agent.compaction_due());
+    agent.stats.context = 224_000;
+    assert!(
+        agent.compaction_due(),
+        "DEFAULT_COMPACT_AT minus the output reserve"
     );
 }

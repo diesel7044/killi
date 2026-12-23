@@ -1,6 +1,7 @@
 use super::*;
 
 pub const COMPACTED_MARK: &str = "<system-reminder>This conversation was compacted";
+pub const KEPT_MARK: &str = "<system-reminder>What killi itself kept through the compaction:";
 
 pub fn user_prompts(messages: &[Value]) -> Vec<String> {
     messages
@@ -11,8 +12,8 @@ pub fn user_prompts(messages: &[Value]) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn text_prompts(text: &str) -> Vec<String> {
-    if text.starts_with(COMPACTED_MARK) {
+pub(crate) fn text_prompts(text: &str) -> Vec<String> {
+    if text.starts_with(COMPACTED_MARK) || text.starts_with(KEPT_MARK) {
         let mut prompts = Vec::new();
         let mut rest = text;
         while let Some(start) = rest.find("<request>\n") {
@@ -25,6 +26,35 @@ pub(super) fn text_prompts(text: &str) -> Vec<String> {
     } else {
         typed(text).into_iter().collect()
     }
+}
+
+pub fn tool_ends(log_path: &Path) -> HashMap<String, super::ToolEnd> {
+    let Ok(bytes) = std::fs::read(log_path) else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::new();
+    for chunk in bytes.split(|b| *b == b'\n') {
+        if chunk.is_empty() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(String::from_utf8_lossy(chunk).as_ref())
+        else {
+            continue;
+        };
+        if entry["type"] == "message"
+            && let (Some(id), Some(tool)) =
+                (entry["message"]["tool_call_id"].as_str(), entry.get("tool"))
+        {
+            out.insert(
+                id.to_string(),
+                super::ToolEnd {
+                    is_error: tool["is_error"].as_bool().unwrap_or(false),
+                    brief: tool["brief"].as_str().unwrap_or_default().to_string(),
+                },
+            );
+        }
+    }
+    out
 }
 
 #[derive(Debug, PartialEq)]
@@ -64,8 +94,8 @@ pub fn replay(loaded: &Loaded, cwd: &Path, keep: usize) -> Vec<Replayed> {
                             .into_iter()
                             .map(Replayed::Prompt),
                     );
-                } else if let Some(prompt) = typed(text) {
-                    shown.push(Replayed::Prompt(prompt));
+                } else {
+                    shown.extend(text_prompts(text).into_iter().map(Replayed::Prompt));
                 }
             }
             Some("assistant") => {

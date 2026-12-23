@@ -18,11 +18,19 @@ impl App {
                 "`{alias}` is hidden by [models_filter.<provider>]."
             ));
         }
-        let client = match session
+        let model = match session
             .config()
             .resolve_for(Some(alias), crate::config::Surface::Advisor)
-            .and_then(|model| Client::for_surface(model, crate::config::Surface::Advisor))
         {
+            Ok(model) => model,
+            Err(e) => return self.error_report(&e),
+        };
+        if model.public_only {
+            return self.notice(&format!(
+                "`{alias}` takes public data only, so it cannot be an advisor; pick another model with /advisor."
+            ));
+        }
+        let client = match Client::for_surface(model, crate::config::Surface::Advisor) {
             Ok(client) => client,
             Err(e) => return self.error_report(&e),
         };

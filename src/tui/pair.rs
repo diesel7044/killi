@@ -224,15 +224,17 @@ pub(super) async fn pair_kickoff(
     images: &[Image],
 ) -> Result<()> {
     let cfg = app.pair_cfg.clone();
-    let client = |alias: &str, effort: &str| {
-        session
+    let client = |alias: &str, effort: &str| -> Result<Client> {
+        let mut model = session
             .config()
-            .resolve_for(Some(alias), crate::config::Surface::Pair)
-            .and_then(|model| Client::for_surface(model, crate::config::Surface::Pair))
-            .map(|mut client| {
-                client.model.thinking = Thinking::parse(effort);
-                client
-            })
+            .resolve_for(Some(alias), crate::config::Surface::Pair)?;
+        if model.public_only {
+            anyhow::bail!(
+                "`{alias}` takes public data only, so it cannot be a Pair partner; pick another model with /pair."
+            );
+        }
+        model.set_thinking(Thinking::parse(effort));
+        Client::for_surface(model, crate::config::Surface::Pair)
     };
     let (mentor, executor) = match (
         client(&cfg.mentor_model, &cfg.mentor_effort),

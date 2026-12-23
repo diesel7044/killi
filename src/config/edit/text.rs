@@ -114,3 +114,15 @@ pub(super) fn sets_key(line: &str, key: &str) -> bool {
             || rest.chars().next().is_some_and(char::is_whitespace)
     })
 }
+
+pub(super) fn is_array_header(line: &str) -> bool {
+    line.trim_start().starts_with("[[") && header_name(line).is_some()
+}
+
+pub(super) fn array_header_name(line: &str) -> Option<String> {
+    is_array_header(line).then(|| header_name(line)).flatten()
+}
+
+pub(super) fn is_header(line: &str) -> bool {
+    header_name(line).is_some()
+}

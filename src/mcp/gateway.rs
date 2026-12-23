@@ -3,8 +3,6 @@ use super::*;
 use super::connection::RpcError;
 use crate::tools::Output;
 
-const EAGER_TIMEOUT: Duration = Duration::from_secs(30);
-
 impl Mcp {
     fn refused(&self, server: &str) -> Option<Output> {
         self.off
@@ -33,7 +31,8 @@ impl Mcp {
     }
 
     pub async fn start_eager(&mut self, names: &[String]) -> (Vec<Value>, Vec<String>) {
-        self.start_eager_within(names, EAGER_TIMEOUT).await
+        let within = crate::limits::secs(crate::limits::get().mcp_eager_timeout);
+        self.start_eager_within(names, within).await
     }
 
     pub(super) async fn start_eager_within(

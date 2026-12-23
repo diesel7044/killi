@@ -1,3 +1,4 @@
+use super::settings::Settings;
 use super::*;
 
 pub(super) type BannerBlock = (Rc<dyn Fn(usize) -> Vec<String>>, usize, usize);
@@ -98,6 +99,10 @@ pub(super) enum Input {
     Image(crate::config::ImageConfig, Option<String>),
 
     Provider(String, String),
+    ProviderKey(String, String),
+    ProviderKeyAdd(String, Option<String>, Option<String>, Option<String>),
+    ProviderKeyAction(String, usize, &'static str, Option<String>),
+    ProviderNamed(String, String, String),
 
     CustomFetch(CustomFlow),
 
@@ -204,13 +209,19 @@ pub(super) struct App {
 
     pub(super) ask_corrections: Vec<String>,
     pub(super) picker: Option<Picker>,
-
+    pub(super) settings: Option<Settings>,
+    pub(super) settings_reload: bool,
     pub(super) theme_before_preview: Option<String>,
 
     pub(super) search: Option<SearchFlow>,
 
     pub(super) provider: Option<ProviderFlow>,
+    pub(super) known_providers: Vec<String>,
+    pub(super) provider_kinds: Vec<String>,
+    pub(super) key_menu_rows: std::collections::BTreeMap<String, Vec<crate::config::KeyRow>>,
 
+    pub(super) routes: Option<RouteFlow>,
+    pub(super) route_note: Option<String>,
     pub(super) image: Option<ImageFlow>,
 
     pub(super) image_gen: Option<PendingImage>,
@@ -269,9 +280,11 @@ pub(super) struct App {
 
     pub(super) streamed_bytes: u64,
     pub(super) controls: Controls,
+    pub(super) saved_plan: bool,
     pub(super) spinner: usize,
     pub(super) exit_armed: Option<Instant>,
     pub(super) queued: Vec<String>,
+    pub(super) taken_back: Option<String>,
 
     pub(super) send_now: bool,
 
@@ -299,6 +312,7 @@ pub(super) struct App {
     pub(super) complete_at: Option<Instant>,
     pub(super) last_end: Option<LastEnd>,
     pub(super) cwd: PathBuf,
+    pub(super) opened_from: PathBuf,
     pub(super) notify_after: Duration,
 
     pub(super) sees_images: bool,

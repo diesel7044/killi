@@ -8,11 +8,36 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
+use crate::tools::bash::process::sh;
 use crate::tools::{OwnSession, Tracked, track};
 
+#[cfg(test)]
 const OUTPUT_CAP: usize = 64 * 1024;
 
+#[cfg(test)]
 const MODEL_TEXT_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Copy)]
+struct HookCaps {
+    output: usize,
+    model_text: usize,
+}
+
+impl HookCaps {
+    fn configured() -> Self {
+        let limits = crate::limits::get();
+        Self {
+            output: crate::limits::size(limits.hook_output_bytes),
+            model_text: crate::limits::size(limits.hook_model_text_bytes),
+        }
+    }
+
+    #[cfg(test)]
+    const UPSTREAM: Self = Self {
+        output: OUTPUT_CAP,
+        model_text: MODEL_TEXT_BYTES,
+    };
+}
 
 const DRAIN_AFTER_EXIT: Duration = Duration::from_millis(200);
 
@@ -99,7 +124,33 @@ impl HooksConfig {
         tool: Option<&str>,
         cwd: &Path,
         session: &str,
+        payload: Value,
+    ) -> Outcome {
+        self.run_with(event, tool, cwd, session, payload, HookCaps::configured())
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn run_upstream(
+        &self,
+        event: &str,
+        tool: Option<&str>,
+        cwd: &Path,
+        session: &str,
+        payload: Value,
+    ) -> Outcome {
+        self.run_with(event, tool, cwd, session, payload, HookCaps::UPSTREAM)
+            .await
+    }
+
+    async fn run_with(
+        &self,
+        event: &str,
+        tool: Option<&str>,
+        cwd: &Path,
+        session: &str,
         mut payload: Value,
+        caps: HookCaps,
     ) -> Outcome {
         let mut outcome = Outcome::default();
         if disabled() {
@@ -117,7 +168,8 @@ impl HooksConfig {
                 continue;
             }
             let timeout = Duration::from_secs(hook.timeout.unwrap_or(60));
-            let Some((code, stdout, stderr)) = execute(&hook.command, cwd, &input, timeout).await
+            let Some((code, stdout, stderr)) =
+                execute(&hook.command, cwd, &input, timeout, caps.output).await
             else {
                 outcome.failures.push(hook.command.clone());
                 continue;
@@ -126,7 +178,7 @@ impl HooksConfig {
                 let reason = if stderr.trim().is_empty() {
                     format!("blocked by hook `{}`", hook.command)
                 } else {
-                    for_model(stderr.trim())
+                    for_model_with(stderr.trim(), caps.model_text)
                 };
                 outcome.block.get_or_insert(reason);
                 continue;
@@ -143,7 +195,9 @@ impl HooksConfig {
                             .as_str()
                             .or(answer["reason"].as_str())
                             .unwrap_or("no reason given");
-                        outcome.halt.get_or_insert(for_model(reason));
+                        outcome
+                            .halt
+                            .get_or_insert(for_model_with(reason, caps.model_text));
                     }
 
                     let stop_event = matches!(event, "Stop" | "SubagentStop");
@@ -156,19 +210,25 @@ impl HooksConfig {
                             .or(specific["permissionDecisionReason"].as_str())
                             .or(answer["stopReason"].as_str())
                             .unwrap_or("blocked by a hook");
-                        outcome.block.get_or_insert(for_model(reason));
+                        outcome
+                            .block
+                            .get_or_insert(for_model_with(reason, caps.model_text));
                     }
                     if let Some(context) = specific["additionalContext"]
                         .as_str()
                         .filter(|c| !c.is_empty())
                     {
-                        outcome.context.push(for_model(context));
+                        outcome
+                            .context
+                            .push(for_model_with(context, caps.model_text));
                     }
                 }
                 _ if !stdout.trim().is_empty()
                     && matches!(event, "UserPromptSubmit" | "SessionStart") =>
                 {
-                    outcome.context.push(for_model(stdout.trim()));
+                    outcome
+                        .context
+                        .push(for_model_with(stdout.trim(), caps.model_text));
                 }
                 _ => {}
             }
@@ -177,8 +237,8 @@ impl HooksConfig {
     }
 }
 
-fn for_model(text: &str) -> String {
-    let kept = crate::llm::truncate(text, MODEL_TEXT_BYTES);
+fn for_model_with(text: &str, cap: usize) -> String {
+    let kept = crate::llm::truncate(text, cap);
     if kept.len() == text.len() {
         return text.to_string();
     }
@@ -223,22 +283,31 @@ impl Drop for Group {
 }
 
 fn spawn_hook(command: &str, cwd: &Path) -> std::io::Result<tokio::process::Child> {
-    let command = match command.strip_prefix("~/") {
-        Some(rest) => format!("{}/{rest}", crate::config::home().display()),
-        None => command.to_string(),
-    };
-    Command::new("/bin/sh")
+    let command = expand_home(command);
+    let mut child = Command::new(sh());
+    child
         .arg("-c")
         .arg(&command)
         .current_dir(cwd)
         .env("CLAUDE_PROJECT_DIR", cwd)
         .env("KILLI_PROJECT_DIR", cwd)
+        .env("KILLI_HOME", crate::config::killi_home())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .own_session()
-        .kill_on_drop(true)
-        .spawn()
+        .kill_on_drop(true);
+    if let Some(tmp) = crate::tools::tmp_folder::prepare(cwd) {
+        child.env("TMPDIR", tmp);
+    }
+    child.spawn()
+}
+
+fn expand_home(command: &str) -> String {
+    match command.strip_prefix("~/") {
+        Some(rest) => format!("\"$HOME\"/{rest}"),
+        None => command.to_string(),
+    }
 }
 
 async fn execute(
@@ -246,6 +315,7 @@ async fn execute(
     cwd: &Path,
     input: &str,
     timeout: Duration,
+    cap: usize,
 ) -> Option<(i32, String, String)> {
     let mut child = spawn_hook(command, cwd).ok()?;
     let mut group = Group::new(child.id());
@@ -260,7 +330,11 @@ async fn execute(
                 }
                 drop(stdin);
             };
-            tokio::join!(feed, drain(stdout, &mut out), drain(stderr, &mut err))
+            tokio::join!(
+                feed,
+                drain(stdout, &mut out, cap),
+                drain(stderr, &mut err, cap)
+            )
         };
         let wait = child.wait();
         tokio::pin!(io, wait);
@@ -285,13 +359,13 @@ async fn execute(
     ))
 }
 
-async fn drain(pipe: Option<impl AsyncRead + Unpin>, kept: &mut Vec<u8>) {
+async fn drain(pipe: Option<impl AsyncRead + Unpin>, kept: &mut Vec<u8>, cap: usize) {
     let Some(mut pipe) = pipe else {
         return;
     };
     let mut buf = [0; 8192];
     while let Ok(read @ 1..) = pipe.read(&mut buf).await {
-        let room = OUTPUT_CAP.saturating_sub(kept.len());
+        let room = cap.saturating_sub(kept.len());
         kept.extend_from_slice(&buf[..read.min(room)]);
     }
 }
@@ -306,3 +380,15 @@ pub fn tool_payload(name: &str, input: &Value, response: Option<&str>) -> Value 
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod expand_tests {
+    use super::*;
+
+    #[test]
+    fn a_home_command_keeps_spaces_together() {
+        assert_eq!(expand_home("~/bin/my hook.sh"), "\"$HOME\"/bin/my hook.sh");
+        assert_eq!(expand_home("echo ~/x"), "echo ~/x");
+        assert_eq!(expand_home("~/"), "\"$HOME\"/");
+    }
+}

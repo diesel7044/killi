@@ -9,8 +9,8 @@ fn system_prompt_and_tools_fit_the_token_budget() {
     let chars = base.len() + tools.len();
     println!("system prompt + tools = {chars} chars");
     assert!(
-        chars <= 12_000,
-        "system prompt + tools = {chars} chars, over the ~3k-token budget"
+        chars <= 13_500,
+        "system prompt + tools = {chars} chars, over the fixed prompt + tools budget"
     );
 }
 

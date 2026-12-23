@@ -142,7 +142,7 @@ fn insert_with_images(editor: &mut Editor, text: &str, images: &[Image]) {
         }
         let Some((at, i)) = next else { break };
         editor.insert(&rest[..at]);
-        editor.attach(images[i].url.clone());
+        editor.insert_image(images[i].label.clone(), images[i].url.clone());
         rest = &rest[at + images[i].label.len()..];
         placed[i] = true;
     }

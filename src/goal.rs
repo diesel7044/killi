@@ -14,6 +14,10 @@ pub struct Goal {
     pub deadline_ms: Option<u64>,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default)]
+    pub until_done: bool,
+    #[serde(default)]
+    pub from_request: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,7 +56,42 @@ impl Goal {
             status: serde_json::from_value(entry["status"].clone()).unwrap_or_default(),
             deadline_ms: entry["deadline_ms"].as_u64(),
             reason: entry["reason"].as_str().map(String::from),
+            until_done: entry["until_done"].as_bool().unwrap_or(false),
+            from_request: entry["from_request"].as_bool().unwrap_or(false),
         })
+    }
+
+    pub fn armed(&self) -> bool {
+        self.until_done && self.text.is_empty()
+    }
+
+    pub fn running(&self) -> bool {
+        self.until_done && self.status == GoalStatus::Working && !self.text.is_empty()
+    }
+
+    pub fn chip(&self, now_ms: u64) -> String {
+        let deadline = self
+            .deadline_ms
+            .map(|deadline| deadline_label(deadline, now_ms));
+        if self.armed() {
+            return match deadline {
+                Some(label) => format!("until done armed ({label})"),
+                None => "until done armed".to_string(),
+            };
+        }
+        let mut shown = format!("goal:{}", self.status.as_str());
+        let text = normalize(&self.text);
+        if !text.is_empty() {
+            shown.push(' ');
+            shown.push_str(crate::llm::truncate(&text, 24));
+        }
+        if self.until_done {
+            shown.push_str(" until done");
+        }
+        if let Some(label) = deadline {
+            shown.push_str(&format!(" ({label})"));
+        }
+        shown
     }
 
     pub fn expired(&self, now_ms: u64) -> bool {
@@ -61,13 +100,22 @@ impl Goal {
     }
 
     pub fn describe(&self, now_ms: u64) -> String {
-        let mut shown = format!("Session goal [{}]: {}", self.status.as_str(), self.text);
-        if let Some(deadline) = self.deadline_ms {
-            let remaining = deadline.saturating_sub(now_ms);
-            shown.push_str(&format!(" · deadline {}", remaining_label(remaining)));
-            if deadline <= now_ms {
-                shown.push_str(" (passed)");
+        if self.armed() {
+            let mut shown = "Until done is armed: the next request becomes the goal.".to_string();
+            if let Some(deadline) = self.deadline_ms {
+                shown.push_str(&format!(
+                    " Its deadline is {}.",
+                    deadline_label(deadline, now_ms)
+                ));
             }
+            return shown;
+        }
+        let mut shown = format!("Session goal [{}]: {}", self.status.as_str(), self.text);
+        if self.until_done {
+            shown.push_str(" · until done");
+        }
+        if let Some(deadline) = self.deadline_ms {
+            shown.push_str(&format!(" · deadline {}", deadline_label(deadline, now_ms)));
         }
         if let Some(reason) = self.reason.as_deref().filter(|reason| !reason.is_empty()) {
             shown.push_str(&format!(" · {reason}"));
@@ -110,6 +158,16 @@ impl From<&str> for Goal {
 
 pub fn normalize(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub fn one_line(text: &str) -> String {
+    let first = text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    crate::llm::truncate(&normalize(first), 200)
+        .trim()
+        .to_string()
 }
 
 pub fn now_ms() -> u64 {
@@ -163,6 +221,16 @@ pub fn deadline_at(spec: &str, now_ms: u64) -> Result<u64, String> {
 
 fn deadline_error(spec: &str) -> String {
     format!("Invalid deadline “{spec}”; use minutes, hours or days such as 30m, 2h, 1d, or 1d2h.")
+}
+
+fn deadline_label(deadline: u64, now_ms: u64) -> String {
+    let remaining = deadline.saturating_sub(now_ms);
+    let label = remaining_label(remaining);
+    if deadline <= now_ms {
+        format!("{label} (passed)")
+    } else {
+        label
+    }
 }
 
 fn remaining_label(ms: u64) -> String {
@@ -266,7 +334,7 @@ const REFUSALS: &[(&str, &str)] = &[
 
 pub fn blocks(action: &str, goal: Option<Goal>) -> Option<String> {
     let goal = goal?;
-    if goal.status != GoalStatus::Working {
+    if goal.status != GoalStatus::Working || goal.from_request || goal.text.is_empty() {
         return None;
     }
     let verb = REFUSALS
@@ -393,6 +461,54 @@ mod tests {
             );
             assert!(note.contains(verb), "{note}");
         }
+    }
+
+    #[test]
+    fn a_goal_made_from_a_request_never_blocks_leaving() {
+        let mut goal = Goal::new("ship v2");
+        goal.from_request = true;
+        goal.until_done = true;
+        assert_eq!(blocks("Quitting", Some(goal)), None);
+    }
+
+    #[test]
+    fn until_done_shows_in_the_description_and_the_chip() {
+        let mut goal = Goal::new("ship v2");
+        assert!(!goal.describe(0).contains("until done"));
+        goal.until_done = true;
+        goal.deadline_ms = Some(90_000);
+        let described = goal.describe(30_000);
+        assert!(described.contains("until done") && described.contains("deadline 1m"));
+        let chip = goal.chip(30_000);
+        assert!(
+            chip.contains("goal:working") && chip.contains("until done"),
+            "{chip}"
+        );
+        assert!(chip.contains("ship v2") && chip.contains("1m"), "{chip}");
+        let armed = Goal {
+            until_done: true,
+            ..Goal::default()
+        };
+        assert!(armed.armed());
+        assert!(armed.describe(0).contains("armed"));
+        assert!(armed.chip(0).contains("armed"));
+    }
+
+    #[test]
+    fn an_old_goal_entry_loads_without_the_new_flags() {
+        let goal = Goal::from_log(&serde_json::json!({"type": "goal", "goal": "ship v2"})).unwrap();
+        assert!(!goal.until_done && !goal.from_request);
+        let goal = Goal::from_log(&serde_json::json!({
+            "type": "goal", "goal": "ship v2", "until_done": true, "from_request": true
+        }))
+        .unwrap();
+        assert!(goal.until_done && goal.from_request);
+    }
+
+    #[test]
+    fn a_request_becomes_one_short_line() {
+        assert_eq!(one_line("\n  fix the\ttest  \nand run it"), "fix the test");
+        assert!(one_line(&"x".repeat(500)).chars().count() <= 200);
     }
 
     #[test]

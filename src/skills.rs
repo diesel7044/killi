@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use serde_json::{Value, json};
 
-use crate::config::home;
+use crate::config::{home, killi_home};
 use crate::tools::Output;
 
 mod commands;
@@ -41,18 +41,9 @@ impl Skills {
             .ancestors()
             .find(|d| d.join(".git").exists())
             .unwrap_or(cwd);
-        let mut roots = vec![root.join(".agents/skills"), root.join(".claude/skills")];
-        if dirs.is_empty() {
-            roots.push(home().join(".agents/skills"));
-        } else {
-            roots.extend(dirs.iter().map(|d| match d.strip_prefix("~/") {
-                Some(rest) => home().join(rest),
-                None => PathBuf::from(d),
-            }));
-        }
         let mut seen = HashSet::new();
         let mut list = Vec::new();
-        for dir in roots {
+        for dir in roots(root, dirs, &killi_home(), &home()) {
             let Ok(entries) = fs::read_dir(&dir) else {
                 continue;
             };
@@ -128,6 +119,7 @@ impl Skills {
 
     fn content(skill: &Skill) -> Option<String> {
         if let Some(text) = skill.builtin {
+            let text = text.replace("~/.killi", &crate::config::place::display(&killi_home()));
             return Some(format!(
                 "<skill name=\"{}\">\n{}\n</skill>",
                 skill.name,
@@ -264,6 +256,20 @@ impl Skills {
     }
 }
 
+fn roots(root: &Path, dirs: &[String], killi: &Path, home: &Path) -> Vec<PathBuf> {
+    let mut found = vec![root.join(".agents/skills"), root.join(".claude/skills")];
+    if dirs.is_empty() {
+        found.push(killi.join("skills"));
+        found.push(home.join(".agents/skills"));
+    } else {
+        found.extend(dirs.iter().map(|d| match d.strip_prefix("~/") {
+            Some(rest) => home.join(rest),
+            None => PathBuf::from(d),
+        }));
+    }
+    found
+}
+
 fn block(skill: &Skill, request: &str) -> Option<String> {
     let content = Skills::content(skill)?;
     let request = if request.trim().is_empty() {
@@ -381,3 +387,35 @@ pub fn definition() -> Value {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn skills_of_the_killi_folder_come_before_the_agents_ones() {
+        let home = Path::new("/home/u");
+        let killi = home.join(".killi");
+        let work = Path::new("/work");
+        let found = roots(work, &[], &killi, home);
+        assert_eq!(
+            found,
+            vec![
+                work.join(".agents/skills"),
+                work.join(".claude/skills"),
+                killi.join("skills"),
+                home.join(".agents/skills"),
+            ]
+        );
+        let given = roots(
+            work,
+            &["~/mine".to_string(), "/else".to_string()],
+            &killi,
+            home,
+        );
+        assert!(given.contains(&home.join("mine")));
+        assert!(given.contains(&PathBuf::from("/else")));
+        assert!(!given.contains(&killi.join("skills")));
+        assert!(!given.contains(&home.join(".agents/skills")));
+    }
+}

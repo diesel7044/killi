@@ -148,10 +148,7 @@ fn subcommands_are_discoverable_and_fuzzy_complete_without_blocking_arguments() 
         ["resume"]
     );
     assert!(suggest("/pair resume", &entries, none).is_none());
-    assert_eq!(
-        values(&suggest("/swarm ", &entries, none).unwrap()),
-        ["on", "off"]
-    );
+    assert!(suggest("/swarm ", &entries, none).is_none());
     assert_eq!(
         values(&suggest("/goal ", &entries, none).unwrap()),
         [
@@ -235,4 +232,21 @@ fn pi_tui_scores() {
     assert!(fuzzy_match("model", "model").unwrap() < fuzzy_match("model", "models").unwrap());
     assert!(fuzzy_match("v26", "mimo-v2.6-pro").is_some());
     assert!(fuzzy_match("2v", "v2").is_some());
+}
+
+#[test]
+fn a_subcommand_the_command_list_already_offers_shows_once() {
+    let entries = [entry("swarm", &[], "")];
+    let own = |name: &str| match name {
+        "swarm" => ["on", "off", "parallel 8"]
+            .map(|value| Item {
+                value: value.into(),
+                description: format!("own {value}"),
+            })
+            .to_vec(),
+        _ => Vec::new(),
+    };
+    let s = suggest("/swarm ", &entries, own).unwrap();
+    assert_eq!(values(&s), ["on", "off", "parallel 8"]);
+    assert_eq!(s.items[0].description, "own on");
 }

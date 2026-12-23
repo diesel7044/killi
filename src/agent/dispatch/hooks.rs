@@ -13,7 +13,7 @@ impl Agent {
         let outcome = self
             .settings
             .hooks
-            .run(event, tool, &self.ctx.cwd, &self.session.id, payload)
+            .run(event, tool, &self.ctx.cwd(), &self.session.id, payload)
             .await;
         for command in &outcome.failures {
             if self.hook_notified.borrow_mut().insert(command.clone()) {

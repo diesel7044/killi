@@ -62,6 +62,13 @@ const BAR: usize = 24;
 const MIN_BAR: usize = 8;
 
 pub async fn update() -> Result<()> {
+    if own_build() {
+        println!(
+            "killi {} is our own build; there is nothing to update.",
+            env!("CARGO_PKG_VERSION")
+        );
+        return Ok(());
+    }
     let mut status = Status::new();
 
     tokio::select! {
@@ -158,7 +165,14 @@ impl Release {
 }
 
 pub async fn check() -> Result<Option<Release>> {
+    if own_build() {
+        return Ok(None);
+    }
     check_at(&http_client()?, &releases_url(), env!("CARGO_PKG_VERSION")).await
+}
+
+pub(crate) fn own_build() -> bool {
+    env!("CARGO_PKG_VERSION").contains('+')
 }
 
 async fn check_at(http: &reqwest::Client, base: &str, current: &str) -> Result<Option<Release>> {
@@ -392,6 +406,9 @@ fn check_version(staging: &std::path::Path, expected: &str) -> Result<()> {
 
 fn parse(version: &str) -> Vec<u64> {
     version
+        .split('+')
+        .next()
+        .unwrap_or(version)
         .split('.')
         .map(|part| part.parse().unwrap_or(0))
         .collect()

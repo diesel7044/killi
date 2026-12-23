@@ -11,6 +11,7 @@ fn main() {
     println!("cargo::rerun-if-changed=native/skydive.m");
     println!("cargo::rerun-if-changed=native/panel.m");
     println!("cargo::rerun-if-changed=native/Info.plist");
+    println!("cargo::rerun-if-changed=native/webpage.m");
     if env::var("CARGO_CFG_TARGET_OS").unwrap() != "macos" {
         return;
     }
@@ -25,7 +26,7 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let mut archive = Command::new("/usr/bin/libtool");
     archive.args(["-static", "-o"]).arg(out.join("libkil.a"));
-    for name in ["capture", "input", "skydive", "panel"] {
+    for name in ["capture", "input", "skydive", "panel", "webpage"] {
         let object = out.join(format!("{name}.o"));
         run(Command::new("/usr/bin/clang")
             .args([
@@ -65,6 +66,7 @@ fn main() {
         "ImageIO",
         "AVFoundation",
         "Speech",
+        "WebKit",
     ] {
         println!("cargo::rustc-link-lib=framework={framework}");
     }

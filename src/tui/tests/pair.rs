@@ -132,6 +132,7 @@ async fn an_interjected_pair_turn_keeps_the_shared_budget() {
         settings,
         Controls::default(),
         sink,
+        Rc::default(),
     )
     .unwrap();
     agent

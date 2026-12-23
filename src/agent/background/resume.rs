@@ -126,6 +126,9 @@ impl Agent {
         if log.is_empty() {
             bail!("it never started");
         }
+        if crate::delegation::local_busy(&self.client.model) {
+            bail!("this model has a single slot and is busy in this session");
+        }
         let path = self.session.dir.join(log);
         let got = was_sent(&path, sent);
         let (session, report) = Session::resume(&path)?;
@@ -142,6 +145,7 @@ impl Agent {
         let route = Route::default();
         let len = messages.len();
         let mut agent = self.child_agent(
+            self.client.clone(),
             session,
             Rc::new(messages),
             self.child_tools(),
@@ -162,6 +166,9 @@ impl Agent {
                 sent.to_string()
             },
             route,
+            candidates: Vec::new(),
+            private_data: false,
+            key: crate::llm::pacer::key_of(&self.client.model),
         })))
     }
 }

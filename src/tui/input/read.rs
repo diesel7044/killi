@@ -193,21 +193,23 @@ impl App {
                     self.draw()?;
                     continue;
                 }
-
-
-                made = async { self.image_gen.as_mut().expect("an image is generating").as_mut().await }, if self.image_gen.is_some() => {
+                made = async { self.image_gen.as_mut().expect("a generation is running").as_mut().await }, if self.image_gen.is_some() => {
                     self.image_gen = None;
                     match made.1 {
                         Ok(path) => {
                             self.begin(Kind::Note);
-                            self.commit(format!(
-                                "{FAINT}✓{RESET} Image saved: {} ({} KB). @{} shows it to the model.",
-                                tilde(&path),
-                                std::fs::metadata(&path).map_or(0, |m| m.len() / 1024),
-                                path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())
-                            ));
+                            let kb = std::fs::metadata(&path).map_or(0, |m| m.len() / 1024);
+                            if matches!(path.extension().and_then(|e| e.to_str()), Some("wav" | "mp3")) {
+                                self.commit(format!("{FAINT}✓{RESET} Music saved: {} ({kb} KB).", tilde(&path)));
+                            } else {
+                                self.commit(format!(
+                                    "{FAINT}✓{RESET} Image saved: {} ({kb} KB). @{} shows it to the model.",
+                                    tilde(&path),
+                                    path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+                                ));
+                            }
                         }
-                        Err(e) => self.error(&format!("Image failed: {e}")),
+                        Err(e) => self.error(&format!("Generation failed: {e}")),
                     }
                     self.draw()?;
                     continue;

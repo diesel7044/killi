@@ -246,7 +246,7 @@ async fn a_file_too_large_to_read_whole_is_not_read() {
     let dir = crate::test_temp::TempDir::new("killi-bigread");
     let file = fs::File::create(dir.join("big.log")).unwrap();
     file.set_len(MAX_READ + 1).unwrap();
-    let out = read(&ctx(&dir), &json!({"path": "big.log"})).await;
+    let out = read_with(&ctx(&dir), &json!({"path": "big.log"}), MAX_READ).await;
     assert!(
         out.is_error && out.text.contains("too large to read whole"),
         "{}",
@@ -254,7 +254,7 @@ async fn a_file_too_large_to_read_whole_is_not_read() {
     );
     let image = fs::File::create(dir.join("big.png")).unwrap();
     image.set_len(MAX_READ + 1).unwrap();
-    let out = read(&ctx(&dir), &json!({"path": "big.png"})).await;
+    let out = read_with(&ctx(&dir), &json!({"path": "big.png"}), MAX_READ).await;
     assert!(
         out.is_error && out.text.contains("too large to read whole"),
         "an image is not handed to a shrinker at any size: {}",

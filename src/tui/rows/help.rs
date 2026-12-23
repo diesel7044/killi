@@ -1,5 +1,7 @@
 use super::super::*;
 
+pub(in crate::tui) const DETAIL_HINT: &str = "Type /help <command> for details and examples.";
+
 pub(in crate::tui) fn help_rows(width: usize, enhanced: bool) -> Vec<String> {
     let mut rows = vec![format!(
         "{BOLD}Commands{RESET} {DIM}type / to search them and your skills{RESET}"
@@ -51,6 +53,16 @@ pub(in crate::tui) fn help_rows(width: usize, enhanced: bool) -> Vec<String> {
             width,
             column + 4,
         ));
+    }
+    rows.push(String::new());
+    rows.push(DETAIL_HINT.to_string());
+    rows
+}
+
+pub(in crate::tui) fn detail_rows(name: &str, body: &str, width: usize) -> Vec<String> {
+    let mut rows = vec![format!("{BOLD}{LAGOON}/{name}{RESET}")];
+    for line in body.lines() {
+        rows.extend(wrap_words(line, width, 0));
     }
     rows.push(String::new());
     rows

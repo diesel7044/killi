@@ -1,3 +1,4 @@
+use super::rows::{detail_rows, details};
 use super::*;
 
 pub(super) fn entries(session: &Setup) -> Vec<Entry> {
@@ -55,6 +56,22 @@ pub(super) fn submission(text: String, images: Vec<Image>) -> Option<Input> {
     Some(Input::Prompt(text, images))
 }
 
+pub(super) fn resolve_command(name: &str) -> Option<&'static Command> {
+    let name = name.trim().trim_start_matches('/');
+    let name = match name {
+        "h" | "?" => "help",
+        "q" => "exit",
+        _ => name,
+    };
+    COMMANDS
+        .iter()
+        .find(|c| c.name == name || c.aliases.contains(&name))
+}
+
+pub(super) fn unknown_help_text(name: &str) -> String {
+    format!("Unknown command `{name}`. Type /help for the list.")
+}
+
 pub(super) fn is_command(name: &str) -> bool {
     COMMANDS
         .iter()
@@ -70,6 +87,7 @@ pub(super) fn runs_at_once(menu: &Suggestions, index: usize) -> bool {
 }
 
 pub(super) const BUSY_COMMANDS: &[&str] = &[
+    "route",
     "btw",
     "plan",
     "swarm",
@@ -81,12 +99,27 @@ pub(super) const BUSY_COMMANDS: &[&str] = &[
     "sessions",
     "help",
     "effort",
+    "until-done",
     #[cfg(target_os = "macos")]
     "skydive",
 ];
 
 pub(super) fn effort_named(model: &str, efforts: &[&str], arg: &str) -> Result<String, String> {
     let effort = arg.trim().to_lowercase();
+    match effort.split_whitespace().next().unwrap_or_default() {
+        "ultra" | "ultracode" => {
+            return Err("That old thinking mode is gone: delegation is always on; pick a thinking level with /effort.".into());
+        }
+        "persistent" => {
+            return Err("Use /until-done [minutes|off] to work until done.".into());
+        }
+        _ => {}
+    }
+    if effort.split_whitespace().count() > 1 {
+        return Err(
+            "A thinking level takes no extra words; use /until-done [minutes|off] for time.".into(),
+        );
+    }
     if efforts.contains(&effort.as_str()) {
         Ok(effort)
     } else if effort.is_empty() {
@@ -106,26 +139,44 @@ pub(super) const COMMANDS: &[Command] = &[
     Command {
         name: "provider",
         aliases: &[],
-        args: "[name]",
-        about: "Add a provider and its models with an API key",
+        args: "[name [key|keys|key remove <n>]]",
+        about: "Add a provider or manage its API keys",
+    },
+    Command {
+        name: "settings",
+        aliases: &[],
+        args: "",
+        about: "Change model context, compaction, thinking, workers and the work folder",
+    },
+    Command {
+        name: "status",
+        aliases: &[],
+        args: "",
+        about: "Show this model's window, thinking ceiling and key",
     },
     Command {
         name: "model",
         aliases: &[],
         args: "[alias]",
-        about: "Switch model",
+        about: "Switch this session's model",
     },
     Command {
         name: "backup-model",
         aliases: &[],
         args: "[alias]",
-        about: "Set the model every session falls back to when the primary keeps failing",
+        about: "Fallback model when the primary keeps failing",
     },
     Command {
         name: "advisor",
         aliases: &[],
         args: "[alias|off]",
         about: "Set the stronger model every session's model can ask for advice",
+    },
+    Command {
+        name: "route",
+        aliases: &["routes", "agents"],
+        args: "",
+        about: "Create and edit routes for worker models",
     },
     Command {
         name: "mcp",
@@ -144,19 +195,31 @@ pub(super) const COMMANDS: &[Command] = &[
         name: "image",
         aliases: &[],
         args: "[<prompt>|config]",
-        about: "Generate an image into this folder; config (or no setup yet) asks for the service first",
+        about: "Generate an image here; config sets up the service",
+    },
+    Command {
+        name: "music",
+        aliases: &[],
+        args: "<prompt>",
+        about: "Generate music here and save it in the working folder",
     },
     Command {
         name: "web-search-config",
         aliases: &[],
         args: "",
-        about: "Set what web_search asks: brave, tavily, keenable or your own searxng",
+        about: "Choose the web_search provider and its settings",
     },
     Command {
         name: "effort",
         aliases: &["thinking"],
         args: "[level]",
-        about: "Switch thinking effort",
+        about: "Thinking level for this model",
+    },
+    Command {
+        name: "until-done",
+        aliases: &[],
+        args: "[minutes|off]",
+        about: "Keep working until the request is done",
     },
     Command {
         name: "theme",
@@ -180,13 +243,13 @@ pub(super) const COMMANDS: &[Command] = &[
         name: "btw",
         aliases: &[],
         args: "<question>",
-        about: "Ask a side question, also while the agent works; not kept",
+        about: "Ask on the side; the answer is not kept",
     },
     Command {
         name: "schedule",
         aliases: &[],
         args: "<interval> <task>",
-        about: "Repeat a task; /schedule lists tasks and /schedule cancel <id> removes one",
+        about: "Repeat a task on an interval; list or cancel jobs",
     },
     Command {
         name: "compact",
@@ -198,13 +261,13 @@ pub(super) const COMMANDS: &[Command] = &[
         name: "recap",
         aliases: &[],
         args: "",
-        about: "Recap the session in 100 characters; also after each turn that used tools",
+        about: "Recap the session in 100 characters",
     },
     Command {
         name: "undo",
         aliases: &[],
         args: "",
-        about: "Put files back as they were before the last turn",
+        about: "Restore files from before the last turn",
     },
     Command {
         name: "plan",
@@ -215,14 +278,14 @@ pub(super) const COMMANDS: &[Command] = &[
     Command {
         name: "swarm",
         aliases: &[],
-        args: "[task|on|off|parallel <n>]",
-        about: "Swarm mode: split work across many subagents",
+        args: "[task|parallel <n>]",
+        about: "Split work across many subagents",
     },
     Command {
         name: "mode",
         aliases: &[],
         args: "[focus|orchestrate]",
-        about: "Working mode: subagents in the foreground, or all in the background",
+        about: "Run helper agents in the foreground or background",
     },
     Command {
         name: "verbosity",
@@ -252,31 +315,31 @@ pub(super) const COMMANDS: &[Command] = &[
         name: "session",
         aliases: &["share"],
         args: "",
-        about: "Copy this session's id, log path and summary, to paste into another agent",
+        about: "Copy this session's handoff for another agent",
     },
     Command {
         name: "sessions",
         aliases: &[],
         args: "",
-        about: "The other killi sessions running on this machine, and what each is doing",
+        about: "Other killi sessions running on this machine",
     },
     Command {
         name: "later",
         aliases: &[],
         args: "[done N]",
-        about: "What the agent noted for later in this folder; done N crosses one off",
+        about: "Notes for later in this folder; done N crosses one off",
     },
     Command {
         name: "memory",
         aliases: &["remember"],
         args: "[add <fact>|forget N]",
-        about: "What killi remembers about you in every project; /remember <fact> saves one",
+        about: "Remembered facts for every project",
     },
     Command {
         name: "prune",
         aliases: &[],
         args: "[keep]",
-        about: "Delete every session on this machine but the newest few",
+        about: "Delete old sessions but the newest few",
     },
     Command {
         name: "reload",
@@ -287,8 +350,8 @@ pub(super) const COMMANDS: &[Command] = &[
     Command {
         name: "help",
         aliases: &[],
-        args: "",
-        about: "Commands and keys",
+        args: "[command]",
+        about: "Commands and keys; /help <name> explains one",
     },
     Command {
         name: "exit",
@@ -320,7 +383,11 @@ pub(super) const KEYS: &[(&str, &str)] = &[
     ("Shift+Tab", "plan mode"),
     ("Ctrl+O", "show the last tool output or thought in full"),
     ("Ctrl+V", "paste an image (Cmd+V too in Kil)"),
-    ("↑ ↓", "history"),
+    (
+        "↑ ↓",
+        "history; while a message waits and the prompt is empty, ↑ takes it back to edit",
+    ),
+    ("Ctrl+X", "while a message waits, cancel the newest one"),
     (
         "Shift+arrows",
         "select in the prompt, by words with Alt; typing replaces it (a drag in fullscreen mode)",
@@ -338,7 +405,8 @@ pub(super) const KEYS: &[(&str, &str)] = &[
 impl App {
     pub(super) fn run_local(&mut self, name: &str, arg: &str) -> bool {
         match (name, arg) {
-            ("help" | "h" | "?", _) => self.help(),
+            ("help" | "h" | "?", arg) => self.help(arg),
+            ("route" | "routes" | "agents", _) if self.route_local(arg) => {}
             ("goal", "") => {
                 let note = self
                     .controls
@@ -361,9 +429,6 @@ impl App {
             }
             ("btw", "") => self.error("Ask with /btw <question>."),
             ("plan", _) => self.toggle_plan(),
-            ("swarm", "") => self.set_swarm(!self.controls.swarm.get(), false),
-            ("swarm", "on") => self.set_swarm(true, true),
-            ("swarm", "off") => self.set_swarm(false, true),
             ("mode", "") if self.busy.is_none() => self.open_mode_picker(),
             ("mode", name) if !name.is_empty() => self.set_mode(name),
             ("verbosity", "") if self.busy.is_none() => self.open_verbosity_picker(),
@@ -413,10 +478,22 @@ impl App {
         true
     }
 
-    fn help(&mut self) {
+    fn help(&mut self, arg: &str) {
         self.begin(Kind::Note);
         let enhanced = ENHANCED.load(Ordering::Relaxed);
-        self.emit(Line::block(move |width| help_rows(width, enhanced)));
+        let arg = arg.trim();
+        if arg.is_empty() {
+            self.emit(Line::block(move |width| help_rows(width, enhanced)));
+        } else if let Some(command) = resolve_command(arg) {
+            if let Some(body) = details(command.name) {
+                self.emit(Line::block(move |width| {
+                    detail_rows(command.name, &body, width)
+                }));
+            }
+        } else {
+            self.commit(format!("{DIM}{}{RESET}", unknown_help_text(arg)));
+            self.emit(Line::block(move |width| help_rows(width, enhanced)));
+        }
         self.last_kind = Kind::None;
     }
 
@@ -566,8 +643,8 @@ impl App {
         if sent < items.len() {
             self.notice(&format!(
                 "Only the first {sent} go into the prompt ({} entries / {} KB); remove some to make the rest apply.",
-                crate::memory::MAX_ITEMS,
-                crate::memory::MAX_BYTES / 1024
+                crate::memory::max_items(),
+                crate::memory::max_bytes() / 1024
             ));
         } else {
             self.notice(
@@ -610,5 +687,39 @@ impl App {
                 .is_some_and(|s| !s.is_empty());
             if dirty { format!("{branch}*") } else { branch }
         })
+    }
+}
+
+#[cfg(test)]
+mod help_tests {
+    use super::*;
+
+    #[test]
+    fn help_finds_aliases_with_or_without_a_slash() {
+        assert_eq!(resolve_command("thinking").map(|c| c.name), Some("effort"));
+        assert_eq!(resolve_command("/remember").map(|c| c.name), Some("memory"));
+        assert_eq!(resolve_command("?").map(|c| c.name), Some("help"));
+        assert_eq!(resolve_command("/q").map(|c| c.name), Some("exit"));
+        assert!(resolve_command("no-such-command").is_none());
+    }
+
+    #[test]
+    fn an_unknown_help_name_says_so_and_shows_the_list() {
+        let miss = unknown_help_text("nope");
+        assert!(miss.contains("Unknown command `nope`"), "{miss}");
+        let list = super::super::rows::help_rows(100, true);
+        assert_eq!(
+            list.last().map(String::as_str),
+            Some(super::super::rows::DETAIL_HINT)
+        );
+    }
+
+    #[test]
+    fn a_detailed_help_block_starts_with_the_command_name() {
+        let body = super::super::rows::details("effort").unwrap();
+        let rows = super::super::rows::detail_rows("effort", &body, 100);
+        let bare = text::sanitize(&rows[0]);
+        assert_eq!(bare.trim(), "/effort");
+        assert!(rows.iter().all(|row| text::width(row) <= 100));
     }
 }

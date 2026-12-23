@@ -29,11 +29,119 @@ struct Request<'a> {
     max_completion_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_budget_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_control: Option<bool>,
 }
 
 #[derive(Serialize)]
 struct StreamOptions {
     include_usage: bool,
+}
+
+pub(super) fn parse_completion(
+    body: &Value,
+    names: &std::collections::BTreeMap<String, String>,
+) -> Result<Reply, Failure> {
+    let choice = body.pointer("/choices/0").ok_or_else(|| {
+        Failure::of(
+            ErrorKind::BadResponse,
+            None,
+            false,
+            "JSON response has no choices[0]".into(),
+        )
+    })?;
+    let message = choice.get("message").unwrap_or(choice);
+    let mut reply = Reply::default();
+    if let Some(content) = message.get("content") {
+        if let Some(text) = content.as_str() {
+            reply.text.push_str(text);
+        } else if let Some(parts) = content.as_array() {
+            for part in parts {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    reply.text.push_str(text);
+                } else if let Some(text) = part.get("content").and_then(Value::as_str) {
+                    reply.text.push_str(text);
+                }
+            }
+        }
+    }
+    for &key in &REASONING_KEYS {
+        if let Some(text) = message.get(key).and_then(Value::as_str)
+            && !text.is_empty()
+        {
+            reply.reasoning.push_str(text);
+            reply.reasoning_key = Some(key);
+            break;
+        }
+    }
+    if let Some(details) = message
+        .get("reasoning_details")
+        .filter(|v| v.is_array() || v.is_object())
+    {
+        reply.reasoning_items.push(details.clone());
+    }
+    if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+        for call in calls {
+            let id = call
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let name = call
+                .pointer("/function/name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let name = session_name(names, name);
+            let arguments = call
+                .pointer("/function/arguments")
+                .and_then(Value::as_str)
+                .unwrap_or("{}")
+                .to_string();
+            let extra_content = call.get("extra_content").filter(|v| !v.is_null()).cloned();
+            reply.tool_calls.push(ToolCall {
+                id,
+                name,
+                arguments,
+                extra_content,
+            });
+        }
+    }
+    reply.finish_reason = choice
+        .get("finish_reason")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if let Some(usage) = body.get("usage") {
+        let prompt = usage
+            .get("prompt_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let completion = usage
+            .get("completion_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let reasoning = usage
+            .pointer("/completion_tokens_details/reasoning_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let cache_reported = usage
+            .pointer("/prompt_tokens_details/cached_tokens")
+            .is_some();
+        let cached = usage
+            .pointer("/prompt_tokens_details/cached_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        reply.usage = Usage {
+            prompt,
+            cached,
+            cache_reported,
+            completion,
+            reasoning,
+        };
+    }
+    reply.repair_call_arguments();
+    Ok(reply)
 }
 
 pub(super) fn prepare(
@@ -42,9 +150,21 @@ pub(super) fn prepare(
     tools: &[Value],
     cache_key: &str,
 ) -> Result<Prepared> {
-    let max_output = model
-        .max_output
-        .map(|n| cap_output(model, messages, tools, n).clamp(1, 131_072));
+    let numeric = model.thinking_tokens.is_some();
+    let reply_budget = model
+        .reply_tokens
+        .or(model.max_output)
+        .or_else(|| model.context_window.map(crate::config::room::reply_default))
+        .unwrap_or(16_384);
+    let reply = cap_output(model, messages, tools, reply_budget).clamp(1, 131_072);
+    let max_output = if numeric {
+        Some(reply.saturating_add(model.thinking_tokens.unwrap_or(0)))
+    } else {
+        model
+            .reply_tokens
+            .or(model.max_output)
+            .map(|n| cap_output(model, messages, tools, n).clamp(1, 131_072))
+    };
     let mut messages = replay_history(messages);
     repair_call_arguments(&mut messages);
     if !model.capabilities.image_in {
@@ -65,10 +185,12 @@ pub(super) fn prepare(
             .iter()
             .any(|m| REASONING_KEYS.iter().any(|k| m.get(*k).is_some()))
     };
-    let reasoning_effort = match &model.thinking {
-        Thinking::Effort(effort) => Some(effort.as_str()),
-        Thinking::On if has_reasoning() => Some("medium"),
-        Thinking::On | Thinking::Off => None,
+    let reasoning_effort = match model.thinking.wire_effort() {
+        Some(effort) if !numeric || effort != "off" => Some(effort),
+        Some(_) => None,
+        None if numeric => None,
+        None if model.thinking != Thinking::Off && has_reasoning() => Some("medium"),
+        None => None,
     };
     let tools = map_tools(tools, &model.tool_names);
     let request = Request {
@@ -80,15 +202,21 @@ pub(super) fn prepare(
             include_usage: true,
         },
         prompt_cache_key: (!gemini).then_some(cache_key),
-        max_tokens: max_output.filter(|_| !completion_style),
-        max_completion_tokens: max_output.filter(|_| completion_style),
+        max_tokens: (numeric || !completion_style)
+            .then_some(max_output)
+            .flatten(),
+        max_completion_tokens: (!numeric && completion_style)
+            .then_some(max_output)
+            .flatten(),
         reasoning_effort,
+        reasoning_budget_tokens: numeric.then_some(model.thinking_tokens.unwrap_or(0)),
+        reasoning_control: numeric.then_some(true),
     };
     Ok(Prepared {
         url: format!("{}/chat/completions", model.base_url),
         body: serde_json::to_vec(&request)?,
         headers: vec![
-            ("authorization".into(), format!("Bearer {}", model.api_key)),
+            ("authorization".into(), format!("Bearer {}", model.key())),
             ("content-type".into(), "application/json".into()),
         ],
     })
@@ -427,6 +555,9 @@ fn merge_reasoning_detail(reply: &mut Reply, detail: &Value) {
                 .position(|item| same_type(item) && item["index"].as_u64() == Some(index))
         })
         .or_else(|| {
+            if detail.get("index").and_then(Value::as_u64).is_some() {
+                return None;
+            }
             detail.get("id").and_then(Value::as_str).and_then(|id| {
                 reply
                     .reasoning_items

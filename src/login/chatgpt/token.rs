@@ -8,11 +8,12 @@ pub fn signed_in() -> bool {
         .is_some_and(|credentials| credentials.signed_in())
 }
 
-pub async fn access_token(
+pub async fn access_token_for(
     http: &reqwest::Client,
+    provider: &str,
     rejected: Option<&str>,
 ) -> Result<String, TokenError> {
-    access_token_at(http, &credentials_path(), TOKEN_URL, rejected).await
+    access_token_at(http, &credentials_path_for(provider), TOKEN_URL, rejected).await
 }
 
 pub(super) async fn access_token_at(

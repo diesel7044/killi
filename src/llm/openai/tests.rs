@@ -184,20 +184,9 @@ fn stored_arguments_that_arent_json_are_repaired_on_the_copy_being_sent() {
     let model = ResolvedModel {
         alias: "m".into(),
         model: "gpt".into(),
-        display_name: None,
         protocol: crate::config::Protocol::OpenAi,
         base_url: "http://localhost".into(),
-        api_key: String::new(),
-        headers: Default::default(),
-        tool_names: Default::default(),
-        session_header: None,
-        ca_file: None,
-        max_output: None,
-        context_window: None,
-        capabilities: Default::default(),
-        thinking: Thinking::Off,
-        cache_control: false,
-        plan: None,
+        ..ResolvedModel::unconfigured()
     };
     let messages = vec![json!({
         "role": "assistant", "content": null,
@@ -352,20 +341,9 @@ fn prepare_marks_breakpoints_only_when_the_model_asks() {
     let mut model = ResolvedModel {
         alias: "m".into(),
         model: "claude".into(),
-        display_name: None,
         protocol: crate::config::Protocol::OpenAi,
         base_url: "http://localhost".into(),
-        api_key: String::new(),
-        headers: Default::default(),
-        tool_names: Default::default(),
-        session_header: None,
-        ca_file: None,
-        max_output: None,
-        context_window: None,
-        capabilities: Default::default(),
-        thinking: Thinking::Off,
-        cache_control: false,
-        plan: None,
+        ..ResolvedModel::unconfigured()
     };
     let messages = vec![
         json!({"role": "system", "content": "rules"}),
@@ -389,20 +367,9 @@ fn images_become_text_when_the_model_cannot_see_them() {
     let model = ResolvedModel {
         alias: "m".into(),
         model: "text".into(),
-        display_name: None,
         protocol: crate::config::Protocol::OpenAi,
         base_url: "http://localhost".into(),
-        api_key: String::new(),
-        headers: Default::default(),
-        tool_names: Default::default(),
-        session_header: None,
-        ca_file: None,
-        max_output: None,
-        context_window: None,
-        capabilities: Default::default(),
-        thinking: Thinking::Off,
-        cache_control: false,
-        plan: None,
+        ..ResolvedModel::unconfigured()
     };
     let messages = vec![json!({"role": "user", "content": [
         {"type": "text", "text": "look"},
@@ -438,20 +405,11 @@ fn prepare_caps_output_from_context_and_preserves_string_reasoning() {
     let model = ResolvedModel {
         alias: "m".into(),
         model: "gpt-4".into(),
-        display_name: None,
         protocol: crate::config::Protocol::OpenAi,
         base_url: "http://localhost".into(),
-        api_key: String::new(),
-        headers: Default::default(),
-        tool_names: Default::default(),
-        session_header: None,
-        ca_file: None,
         max_output: Some(2_000),
         context_window: Some(2_000),
-        capabilities: Default::default(),
-        thinking: Thinking::Off,
-        cache_control: false,
-        plan: None,
+        ..ResolvedModel::unconfigured()
     };
     let messages = vec![
         json!({"role": "user", "content": "hello"}),
@@ -497,20 +455,10 @@ fn mapped_tool_names_go_out_and_come_back() {
     let model = ResolvedModel {
         alias: "m".into(),
         model: "gpt".into(),
-        display_name: None,
         protocol: crate::config::Protocol::OpenAi,
         base_url: "http://localhost".into(),
-        api_key: String::new(),
-        headers: Default::default(),
         tool_names: BTreeMap::from([("bash".to_string(), "run_command".to_string())]),
-        session_header: None,
-        ca_file: None,
-        max_output: None,
-        context_window: None,
-        capabilities: Default::default(),
-        thinking: Thinking::Off,
-        cache_control: false,
-        plan: None,
+        ..ResolvedModel::unconfigured()
     };
     let messages = vec![
         json!({"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]}),
@@ -837,20 +785,11 @@ fn the_prepared_body_is_the_same_every_time() {
     let model = ResolvedModel {
         alias: "m".into(),
         model: "gpt-test".into(),
-        display_name: None,
         protocol: crate::config::Protocol::OpenAi,
         base_url: "http://localhost".into(),
         api_key: "k".into(),
-        headers: Default::default(),
         tool_names: BTreeMap::from([("bash".to_string(), "run_command".to_string())]),
-        session_header: None,
-        ca_file: None,
-        max_output: None,
-        context_window: None,
-        capabilities: Default::default(),
-        thinking: Thinking::Off,
-        cache_control: false,
-        plan: None,
+        ..ResolvedModel::unconfigured()
     };
     let messages = vec![
         json!({"role": "system", "content": "rules"}),
@@ -910,4 +849,150 @@ fn a_flood_of_streamed_calls_is_capped() {
     parser.event(&end, &mut reply, &mut sink).unwrap();
     parser.finish(&mut reply).unwrap();
     assert_eq!(reply.tool_calls.len(), MAX_STREAMED_CALLS);
+}
+
+#[test]
+fn modes_send_the_models_highest_real_effort_not_their_names() {
+    let mut model = ResolvedModel {
+        alias: "m".into(),
+        model: "test".into(),
+        protocol: crate::config::Protocol::OpenAi,
+        base_url: "http://localhost".into(),
+        ..ResolvedModel::unconfigured()
+    };
+    let messages = [json!({"role": "user", "content": "hi"})];
+    for (thinking, expected) in [
+        (Thinking::Effort("low".into()), Some("low")),
+        (Thinking::On, None),
+        (Thinking::Off, None),
+    ] {
+        model.thinking = thinking.clone();
+        let body: Value =
+            serde_json::from_slice(&prepare(&model, &messages, &[], "k").unwrap().body).unwrap();
+        assert_eq!(
+            body["reasoning_effort"].as_str(),
+            expected,
+            "wire effort for {}",
+            thinking.label()
+        );
+        assert!(body.get("reasoning_budget_tokens").is_none());
+    }
+}
+
+#[test]
+fn numeric_levels_send_thinking_and_reply_apart() {
+    use crate::config::local_ladder;
+    let mut model = ResolvedModel {
+        alias: "amd/local".into(),
+        model: "local".into(),
+        protocol: crate::config::Protocol::OpenAi,
+        base_url: "http://localhost".into(),
+        context_window: Some(204_800),
+        levels: local_ladder(),
+        thinking_tokens: Some(20_000),
+        reply_tokens: Some(16_384),
+        thinking: Thinking::Effort("max".into()),
+        ..ResolvedModel::unconfigured()
+    };
+    let messages = [json!({"role": "user", "content": "hi"})];
+    let body: Value =
+        serde_json::from_slice(&prepare(&model, &messages, &[], "k").unwrap().body).unwrap();
+    assert_eq!(body["reasoning_effort"], "max");
+    assert_eq!(body["reasoning_budget_tokens"], 20_000);
+    assert_eq!(body["max_tokens"], 36_384);
+    assert_eq!(body["reasoning_control"], true);
+    assert!(body.get("max_completion_tokens").is_none());
+
+    model.set_thinking(Thinking::Off);
+    let body: Value =
+        serde_json::from_slice(&prepare(&model, &messages, &[], "k").unwrap().body).unwrap();
+    assert_eq!(body["reasoning_budget_tokens"], 0);
+    assert_eq!(body["max_tokens"], 16_384);
+    assert!(body.get("reasoning_effort").is_none());
+    assert_eq!(model.thinking_tokens, Some(0));
+}
+
+#[test]
+fn summary_parts_under_one_id_keep_their_own_indexes() {
+    let mut reply = Reply::default();
+    let part = |index: u64, text: &str| json!({"type":"reasoning.summary","id":"rs_1","index":index,"format":"openai-responses-v1","summary":text});
+    merge_reasoning_detail(&mut reply, &part(0, "first "));
+    merge_reasoning_detail(&mut reply, &part(0, "part"));
+    merge_reasoning_detail(&mut reply, &part(1, "second part"));
+    merge_reasoning_detail(
+        &mut reply,
+        &json!({"type":"reasoning.encrypted","id":"rs_1","index":2,"format":"openai-responses-v1","data":"cipher"}),
+    );
+    let indexes: Vec<_> = reply
+        .reasoning_items
+        .iter()
+        .map(|item| item["index"].clone())
+        .collect();
+    assert_eq!(indexes, [json!(0), json!(1), json!(2)]);
+    assert_eq!(reply.reasoning_items[0]["summary"], "first part");
+    assert_eq!(reply.reasoning_items[1]["summary"], "second part");
+
+    merge_reasoning_detail(
+        &mut reply,
+        &json!({"type":"reasoning.encrypted","id":"rs_1","data":"+"}),
+    );
+    assert_eq!(reply.reasoning_items.len(), 3);
+    assert_eq!(reply.reasoning_items[2]["data"], "cipher+");
+}
+
+#[test]
+fn a_plain_chat_completion_body_parses_text() {
+    let body = json!({
+        "choices": [{
+            "message": {"role": "assistant", "content": "hello"},
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13}
+    });
+    let names = std::collections::BTreeMap::new();
+    let reply = parse_completion(&body, &names).unwrap();
+    assert_eq!(reply.text, "hello");
+    assert!(reply.tool_calls.is_empty());
+    assert_eq!(reply.finish_reason.as_deref(), Some("stop"));
+    assert_eq!(reply.usage.prompt, 10);
+    assert_eq!(reply.usage.completion, 3);
+    assert!(!reply.usage.cache_reported);
+}
+
+#[test]
+fn a_plain_chat_completion_body_parses_tool_calls() {
+    let body = json!({
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "read", "arguments": "{\"path\":\"Cargo.toml\"}"}
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }],
+        "usage": {
+            "prompt_tokens": 5,
+            "completion_tokens": 7,
+            "total_tokens": 12,
+            "prompt_tokens_details": {"cached_tokens": 2},
+            "completion_tokens_details": {"reasoning_tokens": 1}
+        }
+    });
+    let names = std::collections::BTreeMap::new();
+    let reply = parse_completion(&body, &names).unwrap();
+    assert_eq!(reply.text, "");
+    assert_eq!(reply.tool_calls.len(), 1);
+    assert_eq!(reply.tool_calls[0].id, "call_1");
+    assert_eq!(reply.tool_calls[0].name, "read");
+    assert_eq!(reply.tool_calls[0].arguments, "{\"path\":\"Cargo.toml\"}");
+    assert_eq!(reply.finish_reason.as_deref(), Some("tool_calls"));
+    assert_eq!(reply.usage.prompt, 5);
+    assert_eq!(reply.usage.completion, 7);
+    assert_eq!(reply.usage.cached, 2);
+    assert!(reply.usage.cache_reported);
+    assert_eq!(reply.usage.reasoning, 1);
 }

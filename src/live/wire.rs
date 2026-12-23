@@ -9,12 +9,10 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
-use super::{Entry, MAX_TASK_TIMEOUT, TASK_TIMEOUT};
+use super::{Entry, max_task_timeout, task_timeout};
 use crate::broker::{check_socket, ensure_socket_dir, own_user};
 
 const MAX_REQUEST: u64 = 64 * 1024;
-
-const ASK_TIMEOUT: Duration = Duration::from_secs(300);
 
 const QUICK_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -166,16 +164,15 @@ pub async fn send(to: &Entry, request: Request) -> Result<Value> {
     })?;
     check_socket(socket, "session socket")?;
     let wait = match &request {
-        Request::Ask { .. } => ASK_TIMEOUT,
-
+        Request::Ask { .. } => crate::limits::secs(crate::limits::get().peer_ask_timeout),
         Request::Send {
             quick: false,
             timeout,
             ..
         } => Duration::from_secs(
             timeout
-                .unwrap_or(TASK_TIMEOUT)
-                .min(MAX_TASK_TIMEOUT)
+                .unwrap_or_else(task_timeout)
+                .min(max_task_timeout())
                 .saturating_add(TASK_SLACK),
         ),
         _ => QUICK_TIMEOUT,

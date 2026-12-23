@@ -1,5 +1,5 @@
 use super::*;
-use crate::agent::{BgFuture, BgState, BgTask, MAX_BACKGROUND};
+use crate::agent::{BgFuture, BgState, BgTask, max_background};
 use picker::PickerChoice;
 
 pub(super) const MAX_WAKES: usize = 10;
@@ -112,7 +112,8 @@ impl App {
             let label = clip(&text::sanitize_row(&task.label), 40);
             let row = match task.state {
                 BgState::Queued => format!(
-                    "  {FAINT}○{RESET} {DIM}task {id} · {label} · waiting for a slot ({MAX_BACKGROUND} run at once){RESET}"
+                    "  {FAINT}○{RESET} {DIM}task {id} · {label} · waiting for a slot ({} run at once){RESET}",
+                    max_background()
                 ),
                 _ => {
                     let frame = QUARTER[self.spinner % QUARTER.len()];

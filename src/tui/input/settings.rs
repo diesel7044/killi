@@ -9,6 +9,25 @@ impl App {
         } else {
             "Plan mode off."
         });
+        self.save_plan(on);
+    }
+
+    fn save_plan(&mut self, on: bool) {
+        let path = crate::config::killi_home().join("config.toml");
+        match crate::config::set_plan_mode(&path, on) {
+            Ok(()) => {
+                self.saved_plan = on;
+                self.notice(&format!("Saved to {}.", path.display()));
+            }
+            Err(e) => self.error_report(&e),
+        }
+    }
+
+    pub(in crate::tui) fn sync_saved_plan(&mut self) {
+        let on = self.controls.plan.get();
+        if on != self.saved_plan {
+            self.save_plan(on);
+        }
     }
 
     pub(in crate::tui) fn set_mode(&mut self, name: &str) {
@@ -55,19 +74,25 @@ impl App {
         }
     }
 
-    pub(in crate::tui) fn set_swarm(&mut self, on: bool, persist: bool) {
-        self.controls.swarm.set(on);
-        self.notice(if on {
-            "Swarm mode on: the agent splits the work across many subagents with agent_swarm."
-        } else {
-            "Swarm mode off."
-        });
-        if persist {
-            let path = crate::config::killi_home().join("config.toml");
-            match crate::config::set_swarm(&path, on) {
-                Ok(()) => self.notice(&format!("Saved to {}.", path.display())),
-                Err(e) => self.error_report(&e),
-            }
+    pub(in crate::tui) fn set_until_done(&mut self, agent: &mut Agent, arg: &str) {
+        match agent.set_until_done(arg) {
+            Ok(note) => self.notice(&note),
+            Err(e) => self.error_report(&e),
         }
+    }
+
+    pub(in crate::tui) fn answer_now(&mut self) {
+        if self.thinking.is_none()
+            || !self
+                .controls
+                .aside
+                .borrow()
+                .client()
+                .is_some_and(|client| client.can_end_thinking())
+        {
+            return;
+        }
+        self.controls.end_thinking.notify_waiters();
+        self.notice("asked for the answer");
     }
 }

@@ -6,7 +6,7 @@ use std::path::{Component, Path};
 
 use anyhow::{Context, Result, bail};
 
-use super::{BIG_FILE, TakeWork, Taken, base, deadline, git_bytes, paths};
+use super::{TakeWork, Taken, base, deadline, git_bytes, paths};
 
 pub(super) fn self_ignored(work: &TakeWork) -> Result<Vec<(Vec<u8>, String)>> {
     let listed = git_bytes(
@@ -28,7 +28,7 @@ pub(super) fn self_ignored(work: &TakeWork) -> Result<Vec<(Vec<u8>, String)>> {
             let file = Path::new(OsStr::from_bytes(path));
             file.file_name() == Some(OsStr::new(".gitignore"))
                 && fs::symlink_metadata(work.work_tree.join(file))
-                    .is_ok_and(|meta| meta.is_file() && meta.len() <= BIG_FILE)
+                    .is_ok_and(|meta| meta.is_file() && meta.len() <= work.big_file_bytes)
         })
         .collect();
     if rules.is_empty() {

@@ -78,8 +78,8 @@ impl App {
         });
 
         let timeout = timeout
-            .unwrap_or(live::TASK_TIMEOUT)
-            .clamp(1, live::MAX_TASK_TIMEOUT);
+            .unwrap_or_else(live::task_timeout)
+            .clamp(1, live::max_task_timeout());
         self.peer_running.push(Box::pin(run_peer_task(
             view,
             self.peer_task_id as usize,

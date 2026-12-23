@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::config::home;
+use crate::config::{home, killi_home, place};
 use crate::skills::Skills;
 
 pub const DEFAULT: &str = include_str!("prompt/system.md");
@@ -13,15 +13,30 @@ pub struct SystemPrompt {
     pub instruction_tokens: usize,
 }
 
+#[cfg(test)]
 pub fn build(cwd: &Path, skills: &Skills, guidance: &str, memory: &[String]) -> SystemPrompt {
+    build_at(cwd, skills, guidance, memory, None)
+}
+
+pub fn build_at(
+    cwd: &Path,
+    skills: &Skills,
+    guidance: &str,
+    memory: &[String],
+    work_root: Option<&Path>,
+) -> SystemPrompt {
     let mut text = format!(
-        "{}\n\n# Environment\n- Working directory: {}\n- Each bash call starts a fresh shell in the working directory; `cd` doesn't carry over to the next call.\n",
+        "{}\n\n# Environment\n- Working directory: {}\n- Each bash call starts a fresh shell in the working directory; `cd` doesn't carry over to the next call.\n- The first line of each result says on which machine and system the command ran; use that system's commands.\n",
         guidance.trim_end(),
         cwd.display(),
     );
     let listing = top_level(cwd);
     if !listing.is_empty() {
         text.push_str(&format!("- Top of the working directory: {listing}\n"));
+    }
+    if let Some(root) = work_root {
+        text.push('\n');
+        text.push_str(&crate::work::root_prompt(root));
     }
     let files = instruction_files(cwd);
     let mut instructions = String::new();
@@ -76,12 +91,31 @@ fn top_level(cwd: &Path) -> String {
 }
 
 fn instruction_files(cwd: &Path) -> Vec<(PathBuf, String)> {
+    instruction_files_in(cwd, &killi_home(), &home(), place::env_set())
+}
+
+fn instruction_files_in(
+    cwd: &Path,
+    killi: &Path,
+    home: &Path,
+    profile_asked: bool,
+) -> Vec<(PathBuf, String)> {
     let mut found = Vec::new();
-    if let Some(global) = first_existing(&home().join(".agents"), &["AGENTS.md", "agents.md"]) {
+    let profile = first_existing(killi, &["AGENTS.md", "agents.md"]);
+    if !(profile_asked && profile.is_some())
+        && let Some(global) = first_existing(&home.join(".agents"), &["AGENTS.md", "agents.md"])
+    {
         push_nonempty(
             &mut found,
             global.clone(),
             fs::read_to_string(&global).unwrap_or_default(),
+        );
+    }
+    if let Some(profile) = profile {
+        push_nonempty(
+            &mut found,
+            profile.clone(),
+            fs::read_to_string(&profile).unwrap_or_default(),
         );
     }
     let root = cwd
@@ -162,6 +196,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_prompt_leaves_the_system_to_each_command_result() {
+        let dir = std::env::temp_dir().join(format!("killi-env-os-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let prompt = build(&dir, &Skills::default(), DEFAULT, &[]);
+        assert!(
+            !prompt.text.contains("Operating system:"),
+            "{}",
+            prompt.text
+        );
+        assert!(
+            prompt.text.contains(
+                "The first line of each result says on which machine and system the command ran; use that system's commands."
+            ),
+            "{}",
+            prompt.text
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_environment_carries_no_baked_date() {
         let dir = std::env::temp_dir().join(format!("killi-env-date-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -171,10 +225,14 @@ mod tests {
             "{}",
             prompt.text
         );
+        let guidance = prompt
+            .text
+            .split("# Environment")
+            .next()
+            .unwrap_or_default();
         assert!(
-            !prompt.text.contains(&today()),
-            "a date baked into the fixed prompt would go stale: {}",
-            prompt.text
+            !guidance.contains(&today()),
+            "a date baked into the fixed prompt would go stale: {guidance}"
         );
         fs::remove_dir_all(dir).unwrap();
     }
@@ -242,6 +300,49 @@ mod tests {
         fs::write(&memory, "- Uses pnpm, never npm\n").unwrap();
         instructions.refresh_memory();
         assert!(!instructions.memory_changed());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_killi_folder_agents_file_is_read_and_can_replace_the_agents_one() {
+        let dir = std::env::temp_dir().join(format!("killi-prompt-profile-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (home, killi, work) = (dir.join("home"), dir.join("profile"), dir.join("work"));
+        fs::create_dir_all(home.join(".agents")).unwrap();
+        fs::create_dir_all(&killi).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        fs::write(home.join(".agents/AGENTS.md"), "machine rule").unwrap();
+        fs::write(killi.join("AGENTS.md"), "profile rule").unwrap();
+        let text = |files: Vec<(PathBuf, String)>| {
+            files.into_iter().map(|(_, text)| text).collect::<String>()
+        };
+        let profile = text(instruction_files_in(&work, &killi, &home, true));
+        assert!(profile.contains("profile rule"), "{profile}");
+        assert!(!profile.contains("machine rule"), "{profile}");
+        let both = text(instruction_files_in(&work, &killi, &home, false));
+        assert!(both.contains("profile rule"), "{both}");
+        assert!(both.contains("machine rule"), "{both}");
+        let no_profile = text(instruction_files_in(&work, &dir.join("empty"), &home, true));
+        assert!(no_profile.contains("machine rule"), "{no_profile}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_work_folder_root_is_described_only_there() {
+        let dir = std::env::temp_dir().join(format!("killi-prompt-work-{}", std::process::id()));
+        fs::create_dir_all(dir.join("app")).unwrap();
+        let at_root = build_at(&dir, &Skills::default(), "guide", &[], Some(&dir));
+        assert!(
+            at_root.text.contains("folder of projects"),
+            "{}",
+            at_root.text
+        );
+        let in_project = build_at(&dir.join("app"), &Skills::default(), "guide", &[], None);
+        assert!(
+            !in_project.text.contains("folder of projects"),
+            "{}",
+            in_project.text
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

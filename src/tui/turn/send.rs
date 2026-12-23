@@ -97,6 +97,15 @@ impl App {
     }
 
     pub(in crate::tui) fn command_while_busy(&mut self, name: &str, arg: &str) -> bool {
+        if name == "until-done" {
+            self.next_input = Some(Input::Command(
+                "until-done".into(),
+                arg.to_string(),
+                Vec::new(),
+            ));
+            self.notice("Work until done changes after this turn.");
+            return true;
+        }
         if matches!(name, "effort" | "thinking") {
             if arg.trim().is_empty() {
                 self.editor.clear();

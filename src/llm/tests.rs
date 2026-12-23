@@ -1,6 +1,17 @@
 use super::*;
 use error::QUOTA_RECHECK;
 
+#[test]
+fn unset_or_zero_attempt_counts_keep_the_upstream_defaults() {
+    let configured = Attempts::configured();
+    assert_eq!((configured.max, configured.transport), (10, 3));
+    assert_eq!(crate::limits::pick(Some(0), MAX_ATTEMPTS), MAX_ATTEMPTS);
+    assert_eq!(
+        crate::limits::pick(Some(0), TRANSPORT_ATTEMPTS),
+        TRANSPORT_ATTEMPTS
+    );
+}
+
 fn rechecked_once(failure: &Failure) -> bool {
     failure.kind == ErrorKind::Quota
         && failure.retryable
@@ -182,7 +193,7 @@ fn statuses_classify_into_kinds() {
             "prompt is too long"
         )
         .kind,
-        ErrorKind::Other
+        ErrorKind::Overflow
     );
     assert_eq!(
         classify_stream_error(Some(&serde_json::json!(429)), "mid-stream").kind,
@@ -655,8 +666,11 @@ fn retry_after_reads_milliseconds_first() {
 #[test]
 fn provider_error_display_keeps_the_message_text() {
     let error = ProviderError {
+        wait: None,
         status: Some(429),
         kind: ErrorKind::RateLimited,
+        needs: None,
+        fits: None,
         message: "HTTP 429 Too Many Requests: slow down".into(),
         attempts: 3,
         advice: String::new(),
@@ -835,22 +849,9 @@ fn output_cap_reserves_estimated_input_and_never_reaches_zero() {
     assert_eq!(estimated_input_tokens(&[serde_json::json!(1234)], &[]), 1);
     assert_eq!(estimated_input_tokens(&[serde_json::json!(12345)], &[]), 2);
     let model = ResolvedModel {
-        alias: String::new(),
-        model: String::new(),
-        display_name: None,
-        protocol: Protocol::OpenAi,
-        base_url: String::new(),
-        api_key: String::new(),
-        headers: Default::default(),
-        tool_names: Default::default(),
-        session_header: None,
-        ca_file: None,
         max_output: Some(8_000),
         context_window: Some(2_000),
-        capabilities: Default::default(),
-        thinking: crate::config::Thinking::Off,
-        cache_control: false,
-        plan: None,
+        ..ResolvedModel::unconfigured()
     };
     let messages = vec![serde_json::json!({"role": "user", "content": "x".repeat(4_000)})];
     let input = estimated_input_tokens(&messages, &[]);
@@ -910,20 +911,9 @@ fn test_model(base_url: &str) -> ResolvedModel {
     ResolvedModel {
         alias: "m".into(),
         model: "gpt-test".into(),
-        display_name: None,
-        protocol: Protocol::OpenAi,
         base_url: base_url.into(),
         api_key: "test-key".into(),
-        headers: Default::default(),
-        tool_names: Default::default(),
-        session_header: None,
-        ca_file: None,
-        max_output: None,
-        context_window: None,
-        capabilities: Default::default(),
-        thinking: crate::config::Thinking::Off,
-        cache_control: false,
-        plan: None,
+        ..ResolvedModel::unconfigured()
     }
 }
 
@@ -936,7 +926,7 @@ async fn a_named_thinking_signature_rejection_is_retried_once() {
     let (url, arrivals) = serve(vec![rejection.into(), rejection.into()]).await;
     let mut model = test_model(&url);
     model.protocol = Protocol::Anthropic;
-    let client = Client::new(model).unwrap();
+    let client = Client::upstream(model).unwrap();
     let history = serde_json::json!([
         {"role": "user", "content": "hello"},
         {"role": "assistant", "content": "hi", "reasoning_items": [
@@ -973,11 +963,164 @@ fn sse_ok() -> String {
         .into()
 }
 
+#[test]
+fn parse_non_sse_completion_accepts_json_followed_by_data_done() {
+    let body = concat!(
+        "{\"id\":\"chatcmpl-1797600910259\",\"object\":\"chat.completion\",\"created\":1797600910,\"model\":\"DeepSeek-V4.1-Flash\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"Yes, 2+2=4.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":6,\"total_tokens\":18}}\n",
+        "\n",
+        "data: [DONE]\n"
+    );
+    let model = test_model("http://127.0.0.1:1");
+    let reply = parse_non_sse_completion(&model, body).unwrap();
+    assert_eq!(reply.text, "Yes, 2+2=4.");
+    assert_eq!(reply.finish_reason.as_deref(), Some("stop"));
+    assert_eq!(reply.usage.prompt, 12);
+    assert_eq!(reply.usage.completion, 6);
+}
+
+#[test]
+fn parse_non_sse_completion_accepts_json_tool_calls_followed_by_data_done() {
+    let body = concat!(
+        "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":7,\"total_tokens\":12}}\n",
+        "\n",
+        "data: [DONE]\n"
+    );
+    let model = test_model("http://127.0.0.1:1");
+    let reply = parse_non_sse_completion(&model, body).unwrap();
+    assert_eq!(reply.finish_reason.as_deref(), Some("tool_calls"));
+    assert_eq!(reply.tool_calls.len(), 1);
+    assert_eq!(reply.tool_calls[0].name, "bash");
+    assert_eq!(reply.tool_calls[0].arguments, "{\"command\":\"ls\"}");
+}
+
+#[test]
+fn parse_non_sse_completion_accepts_data_prefixed_json_before_done() {
+    let body = concat!(
+        "data: {\"id\":\"chatcmpl-2\",\"object\":\"chat.completion\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n",
+        "\n",
+        "data: [DONE]\n"
+    );
+    let model = test_model("http://127.0.0.1:1");
+    let reply = parse_non_sse_completion(&model, body).unwrap();
+    assert_eq!(reply.text, "hi");
+    assert_eq!(reply.finish_reason.as_deref(), Some("stop"));
+}
+
+#[test]
+fn parse_non_sse_completion_accepts_plain_json() {
+    let body = r#"{"id":"chatcmpl-3","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+    let model = test_model("http://127.0.0.1:1");
+    let reply = parse_non_sse_completion(&model, body).unwrap();
+    assert_eq!(reply.text, "ok");
+    assert_eq!(reply.finish_reason.as_deref(), Some("stop"));
+}
+
+#[tokio::test]
+async fn a_text_event_stream_plain_json_completion_with_trailing_done_is_accepted() {
+    let body = concat!(
+        "{\"id\":\"chatcmpl-1797600910259\",\"object\":\"chat.completion\",\"created\":1797600910,\"model\":\"DeepSeek-V4.1-Flash\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"Yes, 2+2=4.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":6,\"total_tokens\":18}}\n",
+        "\n",
+        "data: [DONE]\n"
+    );
+    let response = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{body}"
+    );
+    let (url, _arrivals) = serve(vec![response.clone(); 12]).await;
+    let client = Client::upstream(test_model(&url)).unwrap();
+    let reply = client
+        .complete(
+            &[serde_json::json!({"role": "user", "content": "hi"})],
+            &[],
+            "k",
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.text, "Yes, 2+2=4.");
+    assert_eq!(reply.finish_reason.as_deref(), Some("stop"));
+    assert_eq!(reply.usage.prompt, 12);
+    assert_eq!(reply.usage.completion, 6);
+}
+
+#[tokio::test]
+async fn a_text_event_stream_plain_json_tool_call_completion_with_trailing_done_is_accepted() {
+    let body = concat!(
+        "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":7,\"total_tokens\":12}}\n",
+        "\n",
+        "data: [DONE]\n"
+    );
+    let response = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{body}"
+    );
+    let (url, _arrivals) = serve(vec![response.clone(); 12]).await;
+    let client = Client::upstream(test_model(&url)).unwrap();
+    let reply = client
+        .complete(
+            &[serde_json::json!({"role": "user", "content": "hi"})],
+            &[],
+            "k",
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.text, "");
+    assert_eq!(reply.finish_reason.as_deref(), Some("tool_calls"));
+    assert_eq!(reply.tool_calls.len(), 1);
+    assert_eq!(reply.tool_calls[0].name, "bash");
+    assert_eq!(reply.tool_calls[0].arguments, "{\"command\":\"ls\"}");
+}
+
+#[tokio::test]
+async fn a_data_prefixed_json_completion_before_done_is_accepted() {
+    let body = concat!(
+        "data: {\"id\":\"chatcmpl-2\",\"object\":\"chat.completion\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n",
+        "\n",
+        "data: [DONE]\n"
+    );
+    let response = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{body}"
+    );
+    let (url, _arrivals) = serve(vec![response.clone(); 12]).await;
+    let client = Client::upstream(test_model(&url)).unwrap();
+    let reply = client
+        .complete(
+            &[serde_json::json!({"role": "user", "content": "hi"})],
+            &[],
+            "k",
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.text, "hi");
+    assert_eq!(reply.finish_reason.as_deref(), Some("stop"));
+}
+
+#[tokio::test]
+async fn a_plain_json_completion_with_application_json_content_type_is_accepted() {
+    let body = r#"{"id":"chatcmpl-3","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+    let response = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n{body}"
+    );
+    let (url, _arrivals) = serve(vec![response.clone(); 12]).await;
+    let client = Client::upstream(test_model(&url)).unwrap();
+    let reply = client
+        .complete(
+            &[serde_json::json!({"role": "user", "content": "hi"})],
+            &[],
+            "k",
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.text, "ok");
+    assert_eq!(reply.finish_reason.as_deref(), Some("stop"));
+}
+
 #[tokio::test]
 async fn a_client_without_a_key_names_the_commands_that_add_one() {
     let mut model = test_model("http://127.0.0.1:1");
     model.api_key.clear();
-    let client = Client::new(model).unwrap();
+    let client = Client::upstream(model).unwrap();
     let error = client
         .complete(&[], &[], "k", &mut |_| {})
         .await
@@ -991,7 +1134,7 @@ async fn a_client_without_a_key_names_the_commands_that_add_one() {
 #[tokio::test]
 async fn a_server_that_closes_without_responding_is_not_hammered() {
     let (url, arrivals) = serve(Vec::new()).await;
-    let client = Client::new(test_model(&url)).unwrap();
+    let client = Client::upstream(test_model(&url)).unwrap();
     let error = client
         .complete(
             &[serde_json::json!({"role": "user", "content": "hi"})],
@@ -1021,7 +1164,7 @@ async fn a_server_that_closes_without_responding_is_not_hammered() {
 #[tokio::test]
 async fn a_connection_failure_can_recover_on_retry() {
     let (url, arrivals) = serve(vec![String::new(), sse_ok()]).await;
-    let client = Client::new(test_model(&url)).unwrap();
+    let client = Client::upstream(test_model(&url)).unwrap();
     let mut retries = 0;
     client
         .complete(
@@ -1055,7 +1198,7 @@ async fn a_reply_with_nothing_to_commit_is_asked_again() {
                         data: [DONE]\n\n"
         .into();
     let (url, arrivals) = serve(vec![sse_finish_only("stop"), thought_only, sse_ok()]).await;
-    let client = Client::new(test_model(&url)).unwrap();
+    let client = Client::upstream(test_model(&url)).unwrap();
     let mut retries = 0;
     let reply = client
         .complete(
@@ -1077,7 +1220,7 @@ async fn a_reply_with_nothing_to_commit_is_asked_again() {
 #[tokio::test]
 async fn a_filtered_empty_reply_is_an_error_not_a_retry() {
     let (url, arrivals) = serve(vec![sse_finish_only("content_filter"), sse_ok()]).await;
-    let client = Client::new(test_model(&url)).unwrap();
+    let client = Client::upstream(test_model(&url)).unwrap();
     let error = client
         .complete(
             &[serde_json::json!({"role": "user", "content": "hi"})],
@@ -1097,7 +1240,7 @@ async fn an_endpoint_that_answered_before_outlasts_the_transport_cap() {
     let closed = vec![String::new(); TRANSPORT_ATTEMPTS as usize];
     let replies = [vec![sse_ok()], closed, vec![sse_ok()]].concat();
     let (url, arrivals) = serve(replies).await;
-    let client = Client::new(test_model(&url)).unwrap();
+    let client = Client::upstream(test_model(&url)).unwrap();
     let hi = [serde_json::json!({"role": "user", "content": "hi"})];
     client.complete(&hi, &[], "k", &mut |_| {}).await.unwrap();
     let mut retries = 0;
@@ -1121,7 +1264,7 @@ async fn a_refused_connection_names_its_cause_and_stops_early() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     drop(listener);
-    let client = Client::new(test_model(&url)).unwrap();
+    let client = Client::upstream(test_model(&url)).unwrap();
     let error = client
         .complete(
             &[serde_json::json!({"role": "user", "content": "hi"})],
@@ -1143,7 +1286,7 @@ async fn a_refused_connection_names_its_cause_and_stops_early() {
 
 #[tokio::test]
 async fn an_unusable_url_fails_at_once() {
-    let client = Client::new(test_model("not a url")).unwrap();
+    let client = Client::upstream(test_model("not a url")).unwrap();
     let error = client
         .complete(
             &[serde_json::json!({"role": "user", "content": "hi"})],
@@ -1178,7 +1321,7 @@ async fn a_timeout_is_retryable_without_the_transport_attempt_cap() {
         .unwrap_err();
     server.abort();
     assert!(error.is_timeout());
-    let failure = transport_failure(error);
+    let failure = transport_failure(error, Attempts::UPSTREAM.transport);
     assert!(failure.retryable);
     assert_eq!(failure.max_attempts, None);
 }
@@ -1190,7 +1333,7 @@ async fn an_invalid_header_fails_without_a_retry_or_connection() {
     model
         .headers
         .insert("invalid header".into(), "value".into());
-    let client = Client::new(model).unwrap();
+    let client = Client::upstream(model).unwrap();
     let mut retries = 0;
     let error = client
         .complete(&[], &[], "k", &mut |delta| {
@@ -1213,7 +1356,7 @@ async fn an_html_success_body_fails_at_once_with_an_excerpt() {
         "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\nconnection: close\r\n\r\n{html}"
     );
     let (url, arrivals) = serve(vec![reply]).await;
-    let client = Client::new(test_model(&url)).unwrap();
+    let client = Client::upstream(test_model(&url)).unwrap();
     let error = client
         .complete(
             &[serde_json::json!({"role": "user", "content": "hi"})],
@@ -1245,7 +1388,7 @@ async fn an_html_success_body_fails_at_once_with_an_excerpt() {
 async fn a_shared_cooldown_paces_concurrent_completes() {
     let limited = "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\nretry-after: 1\r\nconnection: close\r\n\r\n{\"error\":{\"message\":\"slow down\"}}".to_string();
     let (url, arrivals) = serve(vec![limited, sse_ok(), sse_ok()]).await;
-    let first = Client::new(test_model(&url)).unwrap();
+    let first = Client::upstream(test_model(&url)).unwrap();
     let second = first.clone();
     let message = || serde_json::json!({"role": "user", "content": "hi"});
     let (tx, paced) = tokio::sync::oneshot::channel::<()>();
@@ -1282,7 +1425,7 @@ async fn a_shared_cooldown_paces_concurrent_completes() {
 async fn a_rate_limit_paces_the_next_start_of_every_clone() {
     let limited = "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"rpm error\"}}".to_string();
     let (url, arrivals) = serve(vec![limited, sse_ok()]).await;
-    let mut client = Client::new(test_model(&url)).unwrap();
+    let mut client = Client::upstream(test_model(&url)).unwrap();
     let base = Duration::from_millis(200);
     let pace = Rc::new(Pacer::scaled(base, base * 4));
     client.pace = pace.clone();
@@ -1340,7 +1483,7 @@ async fn a_rate_limit_paces_the_next_start_of_every_clone() {
 async fn a_paced_start_spends_none_of_the_rate_limit_budget() {
     let limited = "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\nretry-after: 1\r\nconnection: close\r\n\r\n{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"rpm error\"}}".to_string();
     let (url, arrivals) = serve(vec![limited.clone(), limited, sse_ok()]).await;
-    let mut client = Client::new(test_model(&url)).unwrap();
+    let mut client = Client::upstream(test_model(&url)).unwrap();
     let base = Duration::from_millis(200);
     let pace = Rc::new(Pacer::scaled(base, base * 4));
     client.pace = pace.clone();
@@ -1385,7 +1528,7 @@ async fn a_paced_start_spends_none_of_the_rate_limit_budget() {
 async fn a_request_gives_up_once_it_has_waited_out_its_budget() {
     let limited = "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\nretry-after: 1\r\nconnection: close\r\n\r\n{\"error\":{\"message\":\"slow down\"}}".to_string();
     let (url, arrivals) = serve(vec![limited.clone(), limited.clone(), limited, sse_ok()]).await;
-    let mut client = Client::new(test_model(&url)).unwrap();
+    let mut client = Client::upstream(test_model(&url)).unwrap();
     client.wait_budget = Duration::from_millis(1_500);
     let error = client
         .complete(
@@ -1415,7 +1558,7 @@ fn quota_429(retry_after: u32) -> String {
 #[tokio::test]
 async fn a_quota_429_that_clears_gets_its_answer_and_one_that_stays_fails_after_two() {
     let (url, arrivals) = serve(vec![quota_429(0), sse_ok()]).await;
-    let client = Client::new(test_model(&url)).unwrap();
+    let client = Client::upstream(test_model(&url)).unwrap();
     let message = [serde_json::json!({"role": "user", "content": "hi"})];
     client
         .complete(&message, &[], "k", &mut |_| {})
@@ -1424,7 +1567,7 @@ async fn a_quota_429_that_clears_gets_its_answer_and_one_that_stays_fails_after_
     assert_eq!(arrivals.lock().unwrap().len(), 2);
 
     let (url, arrivals) = serve(vec![quota_429(0), quota_429(0), sse_ok()]).await;
-    let client = Client::new(test_model(&url)).unwrap();
+    let client = Client::upstream(test_model(&url)).unwrap();
     let error = client
         .complete(&message, &[], "k", &mut |_| {})
         .await
@@ -1439,7 +1582,7 @@ async fn a_quota_429_that_clears_gets_its_answer_and_one_that_stays_fails_after_
 async fn a_final_429_too_long_to_wait_out_leaves_no_cooldown_behind() {
     let limited = "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\nretry-after: 3600\r\nconnection: close\r\n\r\n{\"error\":{\"message\":\"come back in an hour\"}}".to_string();
     let (url, arrivals) = serve(vec![limited, sse_ok()]).await;
-    let client = Client::new(test_model(&url)).unwrap();
+    let client = Client::upstream(test_model(&url)).unwrap();
     let message = [serde_json::json!({"role": "user", "content": "hi"})];
     let error = client
         .complete(&message, &[], "k", &mut |_| {})
@@ -1464,7 +1607,7 @@ async fn a_final_429_too_long_to_wait_out_leaves_no_cooldown_behind() {
 async fn a_final_429_paces_the_next_call_for_a_minute_at_most() {
     let limited = "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\nretry-after: 50\r\nconnection: close\r\n\r\n{\"error\":{\"message\":\"slow down\"}}".to_string();
     let (url, _) = serve(vec![limited]).await;
-    let mut client = Client::new(test_model(&url)).unwrap();
+    let mut client = Client::upstream(test_model(&url)).unwrap();
     client.wait_budget = Duration::ZERO;
     let message = [serde_json::json!({"role": "user", "content": "hi"})];
     let before = Instant::now();
@@ -1480,7 +1623,7 @@ async fn a_final_429_paces_the_next_call_for_a_minute_at_most() {
 #[tokio::test]
 async fn a_shared_cooldown_wait_is_announced_and_bounded_by_the_budget() {
     let (url, arrivals) = serve(vec![sse_ok()]).await;
-    let mut client = Client::new(test_model(&url)).unwrap();
+    let mut client = Client::upstream(test_model(&url)).unwrap();
     client.wait_budget = Duration::from_millis(300);
     client
         .cooldown
@@ -1514,7 +1657,7 @@ async fn a_rate_limit_mid_stream_sets_the_shared_cooldown() {
     let (url, arrivals) = serve(vec![limited, completed]).await;
     let mut model = test_model(&url);
     model.protocol = Protocol::Responses;
-    let client = Client::new(model).unwrap();
+    let client = Client::upstream(model).unwrap();
     let peer = client.clone();
     let reply = client
         .complete(
@@ -1551,5 +1694,335 @@ fn wire_ids_fit_the_strict_shape_and_never_merge_two_ids() {
     assert_ne!(
         history::wire_id("functions.read:0"),
         history::wire_id("functions_read_0")
+    );
+}
+
+async fn serve_keys(
+    replies: Vec<String>,
+) -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<Vec<(Instant, String)>>>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen: std::sync::Arc<std::sync::Mutex<Vec<(Instant, String)>>> = Default::default();
+    let recorded = seen.clone();
+    tokio::spawn(async move {
+        let mut replies = replies.into_iter();
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let at = Instant::now();
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 4_096];
+            loop {
+                if let Some(head_end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buffer[..head_end]).to_ascii_lowercase();
+                    let length = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok());
+                    if buffer.len() >= head_end + 4 + length.unwrap_or(0) {
+                        break;
+                    }
+                }
+                match socket.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let request = String::from_utf8_lossy(&buffer).to_ascii_lowercase();
+            let auth = request
+                .lines()
+                .find_map(|line| line.strip_prefix("authorization:"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            recorded.lock().unwrap().push((at, auth));
+            if let Some(reply) = replies.next() {
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+            let _ = socket.shutdown().await;
+        }
+    });
+    (url, seen)
+}
+
+fn keyed_model(base_url: &str, provider: &str, keys: &[&str], pick: KeyPick) -> ResolvedModel {
+    KeyRing::forget(provider);
+    let mut model = test_model(base_url);
+    model.provider = provider.to_string();
+    model.api_key = keys[0].to_string();
+    model.keys = Some(KeyRing::shared(
+        provider,
+        keys.iter().map(|key| key.to_string()).collect(),
+        pick,
+    ));
+    model
+}
+
+fn rate_limited() -> String {
+    concat!(
+        "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\n",
+        "retry-after: 5\r\nconnection: close\r\n\r\n",
+        "{\"error\":{\"message\":\"rate limit\"}}"
+    )
+    .into()
+}
+
+fn quota_exhausted() -> String {
+    concat!(
+        "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\n",
+        "connection: close\r\n\r\n",
+        "{\"error\":{\"message\":\"usage limit reached\"}}"
+    )
+    .into()
+}
+
+fn key_rejected() -> String {
+    concat!(
+        "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\n",
+        "connection: close\r\n\r\n",
+        "{\"error\":{\"message\":\"invalid api key\"}}"
+    )
+    .into()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_rate_limited_key_switches_at_once_without_an_attempt_or_a_sleep() {
+    let (url, seen) = serve_keys(vec![rate_limited(), sse_ok()]).await;
+    let model = keyed_model(
+        &url,
+        "keys-rate-limit",
+        &["key-one", "key-two", "key-three"],
+        KeyPick::Failover,
+    );
+    let client = Client::upstream(model).unwrap();
+    let mut notices = Vec::new();
+    let started = Instant::now();
+    let reply = client
+        .complete(
+            &[serde_json::json!({"role": "user", "content": "hi"})],
+            &[],
+            "cache",
+            &mut |delta| {
+                if let Delta::Notice(text) = delta {
+                    notices.push(text);
+                }
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.text, "ok");
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2, "one failure and one immediate retry");
+    assert_eq!(calls[0].1, "bearer key-one");
+    assert_eq!(calls[1].1, "bearer key-two");
+    assert!(
+        calls[1].0.duration_since(calls[0].0) < Duration::from_secs(1),
+        "no backoff was slept"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the 5-second retry-after was not slept"
+    );
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(
+        notices[0],
+        "keys-rate-limit: key 1 rate-limited, now using key 2 of 3"
+    );
+    for secret in ["key-one", "key-two", "key-three"] {
+        assert!(
+            !notices[0].contains(secret),
+            "a notice must not carry a key"
+        );
+    }
+    assert!(
+        client.keys().status()[0].contains("resting until"),
+        "the failed key rests: {:?}",
+        client.keys().status()
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_spent_quota_takes_the_key_out_for_the_process() {
+    for (provider, first, expected) in [
+        (
+            "keys-quota-unnamed",
+            quota_exhausted(),
+            "key 1 out of quota, now using key 2 of 2",
+        ),
+        (
+            "keys-quota-named",
+            concat!(
+                "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\n",
+                "retry-after: 2\r\nconnection: close\r\n\r\n",
+                "{\"error\":{\"message\":\"usage limit reached\"}}"
+            )
+            .into(),
+            "key 1 out of quota, now using key 2 of 2",
+        ),
+    ] {
+        let (url, seen) = serve_keys(vec![first, sse_ok()]).await;
+        let model = keyed_model(&url, provider, &["key-one", "key-two"], KeyPick::Failover);
+        let client = Client::upstream(model).unwrap();
+        let mut notices = Vec::new();
+        client
+            .complete(
+                &[serde_json::json!({"role": "user", "content": "hi"})],
+                &[],
+                "cache",
+                &mut |delta| {
+                    if let Delta::Notice(text) = delta {
+                        notices.push(text);
+                    }
+                },
+            )
+            .await
+            .unwrap();
+        let calls = seen.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2, "{provider}");
+        assert_eq!(calls[1].1, "bearer key-two", "{provider}");
+        assert_eq!(notices.len(), 1, "{provider}: {notices:?}");
+        assert!(notices[0].contains(expected), "{provider}: {}", notices[0]);
+        assert!(!notices[0].contains("key-one") && !notices[0].contains("key-two"));
+        let state = client.keys().status()[0].clone();
+        assert!(state.contains("resting until"), "{provider}: {state}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_rejected_key_switches_to_the_next_one_at_once() {
+    let (url, seen) = serve_keys(vec![key_rejected(), sse_ok()]).await;
+    let model = keyed_model(
+        &url,
+        "keys-auth",
+        &["key-one", "key-two"],
+        KeyPick::Failover,
+    );
+    let client = Client::upstream(model).unwrap();
+    let mut notices = Vec::new();
+    client
+        .complete(
+            &[serde_json::json!({"role": "user", "content": "hi"})],
+            &[],
+            "cache",
+            &mut |delta| {
+                if let Delta::Notice(text) = delta {
+                    notices.push(text);
+                }
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(notices, ["keys-auth: key 1 rejected, now using key 2 of 2"]);
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].1, "bearer key-two");
+    assert!(client.keys().status()[0].contains("wrong key"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn all_keys_being_out_keeps_the_old_retry_and_attempt_count() {
+    let immediate = concat!(
+        "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\n",
+        "retry-after: 0\r\nconnection: close\r\n\r\n",
+        "{\"error\":{\"message\":\"rate limit\"}}"
+    );
+    let (url, seen) = serve_keys(vec![immediate.into(), key_rejected()]).await;
+    let model = keyed_model(
+        &url,
+        "keys-all-out",
+        &["key-one", "key-two"],
+        KeyPick::Failover,
+    );
+    let client = Client::upstream(model).unwrap();
+    let ring = client.keys();
+    ring.mark_off(0);
+    ring.mark_off(1);
+    let mut notices = Vec::new();
+    let mut retries = 0;
+    let error = client
+        .complete(
+            &[serde_json::json!({"role": "user", "content": "hi"})],
+            &[],
+            "cache",
+            &mut |delta| match delta {
+                Delta::Notice(text) => notices.push(text),
+                Delta::Retry { .. } => retries += 1,
+                _ => {}
+            },
+        )
+        .await
+        .unwrap_err();
+    let provider = error.downcast_ref::<ProviderError>().unwrap();
+    assert_eq!(provider.attempts, 2, "the failures still spend attempts");
+    assert_eq!(provider.kind, ErrorKind::Auth);
+    assert!(retries >= 1, "the ordinary retry still runs");
+    assert!(
+        notices.is_empty(),
+        "no key was left to switch to: {notices:?}"
+    );
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|(_, auth)| auth == "bearer key-one"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rotate_takes_the_next_usable_key_on_every_request() {
+    let (url, seen) = serve_keys(vec![sse_ok(), sse_ok(), sse_ok()]).await;
+    let model = keyed_model(
+        &url,
+        "keys-rotate",
+        &["key-one", "key-two", "key-three"],
+        KeyPick::Rotate,
+    );
+    let client = Client::upstream(model).unwrap();
+    for _ in 0..3 {
+        client
+            .complete(
+                &[serde_json::json!({"role": "user", "content": "hi"})],
+                &[],
+                "cache",
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+    }
+    let calls = seen.lock().unwrap().clone();
+    let auth: Vec<_> = calls.iter().map(|(_, value)| value.as_str()).collect();
+    assert_eq!(
+        auth,
+        ["bearer key-one", "bearer key-two", "bearer key-three"]
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn two_clients_of_one_provider_share_the_ring() {
+    KeyRing::forget("shared-ring");
+    let (url, seen) = serve_keys(vec![sse_ok(), sse_ok()]).await;
+    let config: crate::config::Config = toml::from_str(&format!(
+        "[providers.shared-ring]\ntype = \"openai\"\nbase_url = \"{url}\"\napi_key = \"key-one\"\napi_keys = [\"key-two\"]\n\n\
+         [models.\"shared-ring/m\"]\nprovider = \"shared-ring\"\nmodel = \"m\"\n"
+    ))
+    .unwrap();
+    let first = Client::upstream(config.resolve(Some("shared-ring/m")).unwrap()).unwrap();
+    let second = Client::upstream(config.resolve(Some("shared-ring/m")).unwrap()).unwrap();
+    first.keys().failed(0, KeyFailure::Auth, None).unwrap();
+    for client in [&first, &second] {
+        client
+            .complete(
+                &[serde_json::json!({"role": "user", "content": "hi"})],
+                &[],
+                "cache",
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+    }
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls.iter().all(|(_, auth)| auth == "bearer key-two"),
+        "both clients see the key the first one left: {calls:?}"
     );
 }

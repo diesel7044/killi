@@ -1,7 +1,5 @@
 use super::*;
 
-const MAX_PARALLEL_AGENTS: usize = 4;
-
 pub(super) enum Step {
     Ended(Option<ChildDone>),
     Steered,
@@ -39,7 +37,11 @@ impl Agent {
                 .unwrap_or("subagent")
                 .to_string();
             labels.push(label.clone());
-            self.tool_start(id, "agent", &tools::summary("agent", &args, &self.ctx.cwd));
+            self.tool_start(
+                id,
+                "agent",
+                &tools::summary("agent", &args, &self.ctx.cwd()),
+            );
             let before = self
                 .hook(
                     "PreToolUse",
@@ -62,7 +64,9 @@ impl Agent {
                 hooked.push(Some(args.clone()));
 
                 let fork = args["fork"].as_bool().unwrap_or(orchestrate);
-                jobs.push(self.child(&label, None, fork, prompt));
+                let kind = args["type"].as_str();
+                let private_data = args["private_data"].as_bool().unwrap_or(false);
+                jobs.push(self.child(&label, None, fork, prompt, kind, private_data));
             }
         }
         let ids: Vec<String> = group.iter().map(|(id, _)| id.clone()).collect();
@@ -100,7 +104,8 @@ impl Agent {
         let yields = self.background_ready();
         let steer = self.controls.steer.clone();
         let since = Instant::now();
-        let mut crew = Crew::new(jobs, MAX_PARALLEL_AGENTS, self.ctx.clone());
+        let parallel = crate::limits::count(crate::limits::get().agent_group_parallel);
+        let mut crew = Crew::new(jobs, parallel, self.ctx.clone());
         loop {
             let step = if yields {
                 tokio::select! {

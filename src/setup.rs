@@ -5,11 +5,13 @@ mod settings;
 mod trust;
 
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use serde_json::Value;
 
 use crate::agent::Settings;
 use crate::config::Config;
+use crate::delegation::Delegation;
 use crate::prompt::SystemPrompt;
 use crate::session::Choice;
 use crate::skills::Skills;
@@ -26,8 +28,6 @@ pub(crate) use crate::prompt;
 #[cfg(test)]
 pub(crate) use std::path::Path;
 #[cfg(test)]
-pub(crate) use std::rc::Rc;
-#[cfg(test)]
 pub(crate) use trust::{load_trusted, save_trusted, trust_fingerprint};
 
 pub struct Setup {
@@ -41,7 +41,7 @@ pub struct Setup {
     tools: Vec<Value>,
     settings: Settings,
     skills: Skills,
-
+    delegation: Rc<Delegation>,
     memory: usize,
 
     notes: Vec<String>,

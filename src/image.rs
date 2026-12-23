@@ -20,20 +20,35 @@ impl Settings {
     }
 }
 
-const MAX_DOWNLOAD: usize = 25 * 1024 * 1024;
+pub const TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-enum Payload {
+pub(crate) enum Payload {
     Bytes(Vec<u8>),
     Url(String),
 }
 
+#[cfg(test)]
 pub async fn generate(settings: &Settings, prompt: &str, dir: &Path) -> Result<PathBuf> {
+    generate_named(settings, prompt, dir, None).await
+}
+
+pub async fn generate_named(
+    settings: &Settings,
+    prompt: &str,
+    dir: &Path,
+    file: Option<&str>,
+) -> Result<PathBuf> {
     let http = reqwest::Client::builder()
         .user_agent(crate::llm::USER_AGENT)
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(300))
+        .timeout(TIMEOUT)
         .build()?;
-    let mut body = json!({"model": settings.model, "prompt": prompt, "n": 1});
+    let mut body = json!({
+        "model": settings.model,
+        "prompt": prompt,
+        "n": 1,
+        "response_format": "b64_json"
+    });
     if !settings.size.trim().is_empty() {
         body["size"] = json!(settings.size.trim());
     }
@@ -57,8 +72,7 @@ pub async fn generate(settings: &Settings, prompt: &str, dir: &Path) -> Result<P
     if !status.is_success() {
         bail!("{url} answered {status}: {}", error_gist(&text));
     }
-    let reply: Value =
-        serde_json::from_str(&text).context("the image service answered with non-JSON")?;
+    let reply = reply_json(&text)?;
     let bytes = match payload(&reply)? {
         Payload::Bytes(bytes) => bytes,
         Payload::Url(url) => {
@@ -69,23 +83,66 @@ pub async fn generate(settings: &Settings, prompt: &str, dir: &Path) -> Result<P
                 .and_then(|r| r.error_for_status())
                 .map_err(anyhow::Error::from)
                 .with_context(|| format!("could not download the picture from {url}"))?;
+            let max_download = crate::limits::size(crate::limits::get().image_download_bytes);
             let mut bytes = Vec::new();
             while let Some(chunk) = response.chunk().await? {
                 bytes.extend_from_slice(&chunk);
-                if bytes.len() > MAX_DOWNLOAD {
+                if bytes.len() > max_download {
                     bail!(
                         "the picture at {url} is over {} MB",
-                        MAX_DOWNLOAD / 1024 / 1024
+                        max_download / 1024 / 1024
                     );
                 }
             }
             bytes
         }
     };
-    save(dir, &bytes)
+    let name = file
+        .and_then(file_stem)
+        .unwrap_or_else(|| name_from_prompt(prompt, "image"));
+    save_named(dir, &name, extension(&bytes), &bytes)
 }
 
-fn payload(reply: &Value) -> Result<Payload> {
+pub fn file_stem(file: &str) -> Option<String> {
+    let name = Path::new(file).file_name()?.to_str()?;
+    let stem = Path::new(name).file_stem()?.to_str()?;
+    let stem: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "-_.".contains(c) {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(60)
+        .collect();
+    let stem = stem.trim_matches(['-', '.']);
+    (!stem.is_empty()).then(|| stem.to_string())
+}
+
+pub fn reply_json(text: &str) -> Result<Value> {
+    let trimmed = text.trim();
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        return Ok(value);
+    }
+    for line in trimmed.lines().rev() {
+        let line = line.trim();
+        if !line.is_empty()
+            && let Ok(value) = serde_json::from_str::<Value>(line)
+        {
+            return Ok(value);
+        }
+    }
+    if let Some(start) = trimmed.find('{')
+        && let Ok(value) = serde_json::from_str::<Value>(&trimmed[start..])
+    {
+        return Ok(value);
+    }
+    bail!("{}", error_gist(text))
+}
+
+pub(crate) fn payload(reply: &Value) -> Result<Payload> {
     let first = reply["data"]
         .as_array()
         .and_then(|data| data.first())
@@ -107,16 +164,38 @@ fn payload(reply: &Value) -> Result<Payload> {
     bail!("the image service returned neither b64_json nor a url")
 }
 
-fn error_gist(text: &str) -> String {
-    if let Ok(value) = serde_json::from_str::<Value>(text)
+pub fn error_gist(text: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<Value>(text.trim())
         && let Some(message) = value["error"]["message"].as_str()
     {
-        return message.to_string();
+        return message.replace('\n', " ");
     }
-    crate::llm::truncate(text.trim(), 200).to_string()
+    crate::llm::truncate(text.trim().replace('\n', " ").trim(), 200).to_string()
 }
 
-fn extension(bytes: &[u8]) -> &'static str {
+pub fn name_from_prompt(prompt: &str, kind: &str) -> String {
+    let words: String = prompt
+        .split_whitespace()
+        .take(6)
+        .map(|word| {
+            word.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect::<String>()
+        })
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    let slug: String = words.chars().take(40).collect();
+    let slug = slug.trim_matches('-');
+    if slug.is_empty() {
+        kind.to_string()
+    } else {
+        format!("{kind}-{slug}")
+    }
+}
+
+pub fn extension(bytes: &[u8]) -> &'static str {
     match bytes {
         [0x89, b'P', b'N', b'G', ..] => "png",
         [0xff, 0xd8, ..] => "jpg",
@@ -140,17 +219,12 @@ fn extension(bytes: &[u8]) -> &'static str {
     }
 }
 
-fn save(dir: &Path, bytes: &[u8]) -> Result<PathBuf> {
+pub fn save_named(dir: &Path, name: &str, ext: &str, bytes: &[u8]) -> Result<PathBuf> {
     use std::io::Write;
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let ext = extension(bytes);
-    for n in 0..8 {
+    for n in 0..100 {
         let path = dir.join(match n {
-            0 => format!("image-{nanos}.{ext}"),
-            n => format!("image-{nanos}-{n}.{ext}"),
+            0 => format!("{name}.{ext}"),
+            n => format!("{name}-{}.{ext}", n + 1),
         });
         match std::fs::OpenOptions::new()
             .write(true)
@@ -166,7 +240,21 @@ fn save(dir: &Path, bytes: &[u8]) -> Result<PathBuf> {
             Err(e) => return Err(e).with_context(|| format!("could not write {}", path.display())),
         }
     }
-    bail!("could not name the picture in {}", dir.display())
+    let path = dir.join(format!(
+        "{name}-{}.{ext}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .with_context(|| format!("could not write {}", path.display()))?;
+    file.write_all(bytes)
+        .with_context(|| format!("could not write {}", path.display()))?;
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -189,6 +277,18 @@ mod tests {
     }
 
     #[test]
+    fn keep_alive_spaces_do_not_break_a_streamed_reply() {
+        let body = "                       \n  \n{\"data\": [{\"b64_json\": \"abc\"}]}";
+        assert_eq!(reply_json(body).unwrap()["data"][0]["b64_json"], "abc");
+        let body = "            {\"data\": [{\"url\": \"https://x/y.jpg\"}]}";
+        assert_eq!(
+            reply_json(body).unwrap()["data"][0]["url"],
+            "https://x/y.jpg"
+        );
+        assert!(reply_json("   \n  ").is_err());
+    }
+
+    #[test]
     fn extensions_follow_the_magic_bytes() {
         assert_eq!(extension(&[0x89, b'P', b'N', b'G', 0]), "png");
         assert_eq!(extension(&[0xff, 0xd8, 0xff]), "jpg");
@@ -204,6 +304,22 @@ mod tests {
             "bad model"
         );
         assert_eq!(error_gist(" plain failure "), "plain failure");
+    }
+
+    #[test]
+    fn names_come_from_the_prompt_and_never_overwrite() {
+        assert_eq!(
+            name_from_prompt("A red fox in the snow!", "image"),
+            "image-a-red-fox-in-the-snow"
+        );
+        assert_eq!(name_from_prompt("!!!", "music"), "music");
+        let dir = crate::test_temp::TempDir::new("killi-image-names");
+        let first = save_named(&dir, "image-cat", "png", b"one").unwrap();
+        let second = save_named(&dir, "image-cat", "png", b"two").unwrap();
+        assert_eq!(first.file_name().unwrap(), "image-cat.png");
+        assert_eq!(second.file_name().unwrap(), "image-cat-2.png");
+        assert_eq!(std::fs::read(&first).unwrap(), b"one");
+        assert_eq!(std::fs::read(&second).unwrap(), b"two");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -229,7 +345,7 @@ mod tests {
                 }
             }
             let _ = seen_tx.send(String::from_utf8_lossy(&request).into_owned());
-            let body = format!(r#"{{"data": [{{"b64_json": "{png}"}}]}}"#);
+            let body = format!("   \n{{\"data\": [{{\"b64_json\": \"{png}\"}}]}}");
             let reply = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
@@ -244,7 +360,7 @@ mod tests {
             size: "1024x1024".into(),
         };
         let path = generate(&settings, "a cat", &dir).await.unwrap();
-        assert_eq!(path.extension().unwrap(), "png");
+        assert_eq!(path.file_name().unwrap(), "image-a-cat.png");
         assert_eq!(
             std::fs::read(&path).unwrap(),
             [0x89, b'P', b'N', b'G', 1, 2]
@@ -260,6 +376,10 @@ mod tests {
         );
         assert!(request.contains("\"prompt\":\"a cat\""), "{request}");
         assert!(request.contains("\"size\":\"1024x1024\""), "{request}");
+        assert!(
+            request.contains("\"response_format\":\"b64_json\""),
+            "{request}"
+        );
     }
 
     #[test]

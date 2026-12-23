@@ -8,17 +8,54 @@ use serde_json::Value;
 
 use crate::config::killi_home;
 
+#[cfg(test)]
 pub const MAX_ITEMS: usize = 20;
-
+#[cfg(test)]
 pub const MAX_BYTES: usize = 4096;
-
+#[cfg(test)]
 pub const MAX_CHARS: usize = 240;
 
 pub const LEARNED: &str = "(learned) ";
-
+#[cfg(test)]
 pub const MAX_LEARNED: usize = 8;
 
 const FORMAT: &str = "<!-- killi-memory: 2 -->\n";
+
+pub fn max_items() -> usize {
+    crate::limits::count(crate::limits::get().memory_items)
+}
+
+pub fn max_bytes() -> usize {
+    crate::limits::size(crate::limits::get().memory_bytes)
+}
+
+#[derive(Clone, Copy)]
+struct Caps {
+    items: usize,
+    bytes: usize,
+    chars: usize,
+    learned: usize,
+}
+
+impl Caps {
+    fn configured() -> Self {
+        let limits = crate::limits::get();
+        Self {
+            items: crate::limits::count(limits.memory_items),
+            bytes: crate::limits::size(limits.memory_bytes),
+            chars: crate::limits::size(limits.memory_entry_chars),
+            learned: crate::limits::count(limits.memory_learned),
+        }
+    }
+
+    #[cfg(test)]
+    const UPSTREAM: Self = Self {
+        items: MAX_ITEMS,
+        bytes: MAX_BYTES,
+        chars: MAX_CHARS,
+        learned: MAX_LEARNED,
+    };
+}
 
 pub fn path() -> PathBuf {
     killi_home().join("memory.md")
@@ -34,11 +71,36 @@ pub struct Loaded {
 }
 
 pub fn for_prompt() -> Loaded {
-    for_prompt_in(&path())
+    for_prompt_with(&path(), Caps::configured())
+}
+
+#[cfg(test)]
+fn for_prompt_in(file: &Path) -> Loaded {
+    for_prompt_with(file, Caps::UPSTREAM)
+}
+
+#[cfg(test)]
+fn add_in(file: &Path, fact: &str) -> Result<Saved> {
+    add_with(file, fact, Caps::UPSTREAM)
+}
+
+#[cfg(test)]
+fn learn_in(file: &Path, fact: &str) -> Result<(Saved, Vec<String>)> {
+    learn_with(file, fact, Caps::UPSTREAM)
+}
+
+#[cfg(test)]
+fn edit_in(file: &Path, old: &str, new: &str) -> Result<Edited> {
+    edit_with(file, old, new, Caps::UPSTREAM)
+}
+
+#[cfg(test)]
+fn run_in(file: &Path, args: &Value) -> crate::tools::Output {
+    run_with(file, args, Caps::UPSTREAM)
 }
 
 pub fn add(fact: &str) -> Result<Saved> {
-    add_in(&path(), fact)
+    add_with(&path(), fact, Caps::configured())
 }
 
 pub fn forget(number: usize) -> Result<(String, usize)> {
@@ -85,17 +147,17 @@ pub fn learns(args: &Value) -> bool {
 }
 
 pub fn run(args: &Value) -> crate::tools::Output {
-    run_in(&path(), args)
+    run_with(&path(), args, Caps::configured())
 }
 
-fn run_in(file: &Path, args: &Value) -> crate::tools::Output {
+fn run_with(file: &Path, args: &Value, caps: Caps) -> crate::tools::Output {
     if let Some(old) = args["old"].as_str() {
         if args["add"].is_string() {
             return crate::tools::Output::error(
                 "memory takes `add`, or `old` with `new`, not both: one call changes one entry.",
             );
         }
-        return match edit_in(file, old, args["new"].as_str().unwrap_or_default()) {
+        return match edit_with(file, old, args["new"].as_str().unwrap_or_default(), caps) {
             Ok(Edited::Replaced { at, old, new }) => {
                 let items = list_in(file);
                 crate::tools::Output::ok(format!(
@@ -120,7 +182,7 @@ fn run_in(file: &Path, args: &Value) -> crate::tools::Output {
     if let Some(fact) = args["add"].as_str()
         && learns(args)
     {
-        return match learn_in(file, fact) {
+        return match learn_with(file, fact, caps) {
             Ok((Saved::Added(at), dropped)) => {
                 let items = list_in(file);
                 let dropped = match dropped.as_slice() {
@@ -146,7 +208,7 @@ fn run_in(file: &Path, args: &Value) -> crate::tools::Output {
         };
     }
     if let Some(fact) = args["add"].as_str() {
-        return match add_in(file, fact) {
+        return match add_with(file, fact, caps) {
             Ok(Saved::Added(at)) => {
                 let items = list_in(file);
                 crate::tools::Output::ok(format!(
@@ -197,17 +259,18 @@ fn list_in(file: &Path) -> Vec<String> {
         .collect()
 }
 
-fn for_prompt_in(file: &Path) -> Loaded {
+fn for_prompt_with(file: &Path, caps: Caps) -> Loaded {
     let items = list_in(file);
     let total = items.len();
     let mut sent = Vec::new();
-    let mut bytes = 0;
+    let mut bytes = 0usize;
+    let (max_items, max_bytes) = (caps.items, caps.bytes);
     for item in items {
-        if sent.len() == MAX_ITEMS {
+        if sent.len() == max_items {
             break;
         }
-        let next = bytes + entry_bytes(&item);
-        if next > MAX_BYTES {
+        let next = bytes.saturating_add(entry_bytes(&item));
+        if next > max_bytes {
             break;
         }
         bytes = next;
@@ -216,12 +279,12 @@ fn for_prompt_in(file: &Path) -> Loaded {
     Loaded { items: sent, total }
 }
 
-fn add_in(file: &Path, fact: &str) -> Result<Saved> {
+fn add_with(file: &Path, fact: &str, caps: Caps) -> Result<Saved> {
     let fact = normalize(bare(&normalize(fact)));
     if fact.is_empty() {
         bail!("a memory needs some text");
     }
-    check_chars(&fact)?;
+    check_chars(&fact, caps)?;
     with_lock(file, |file| {
         let mut items = list_in(file);
         if let Some(at) = items.iter().position(|item| same(item, &fact)) {
@@ -232,20 +295,24 @@ fn add_in(file: &Path, fact: &str) -> Result<Saved> {
             }
             return Ok(Saved::Already(at + 1));
         }
-        let bytes = items.iter().map(|item| entry_bytes(item)).sum::<usize>() + entry_bytes(&fact);
-        check_room(&items, bytes)?;
+        let bytes = items
+            .iter()
+            .map(|item| entry_bytes(item))
+            .fold(0usize, |sum, n| sum.saturating_add(n))
+            .saturating_add(entry_bytes(&fact));
+        check_room(&items, bytes, caps)?;
         items.push(fact);
         save(file, &items)?;
         Ok(Saved::Added(items.len()))
     })
 }
 
-fn learn_in(file: &Path, fact: &str) -> Result<(Saved, Vec<String>)> {
+fn learn_with(file: &Path, fact: &str, caps: Caps) -> Result<(Saved, Vec<String>)> {
     let fact = normalize(bare(&normalize(fact)));
     if fact.is_empty() {
         bail!("a memory needs some text");
     }
-    check_chars(&fact)?;
+    check_chars(&fact, caps)?;
     let tagged = format!("{LEARNED}{fact}");
     with_lock(file, |file| {
         let mut items = list_in(file);
@@ -255,15 +322,18 @@ fn learn_in(file: &Path, fact: &str) -> Result<(Saved, Vec<String>)> {
         let mut dropped = Vec::new();
         loop {
             let learned = items.iter().filter(|item| is_learned(item)).count();
-            let bytes =
-                items.iter().map(|item| entry_bytes(item)).sum::<usize>() + entry_bytes(&tagged);
-            if learned < MAX_LEARNED && items.len() < MAX_ITEMS && bytes <= MAX_BYTES {
+            let bytes = items
+                .iter()
+                .map(|item| entry_bytes(item))
+                .fold(0usize, |sum, n| sum.saturating_add(n))
+                .saturating_add(entry_bytes(&tagged));
+            if learned < caps.learned && items.len() < caps.items && bytes <= caps.bytes {
                 break;
             }
             match items.iter().position(|item| is_learned(item)) {
                 Some(oldest) => dropped.push(bare(&items.remove(oldest)).to_string()),
                 None => {
-                    check_room(&items, bytes)?;
+                    check_room(&items, bytes, caps)?;
                     break;
                 }
             }
@@ -301,7 +371,7 @@ fn forget_in(file: &Path, number: usize) -> Result<(String, usize)> {
     })
 }
 
-fn edit_in(file: &Path, old: &str, new: &str) -> Result<Edited> {
+fn edit_with(file: &Path, old: &str, new: &str, caps: Caps) -> Result<Edited> {
     let old = normalize(old);
     let new = normalize(new);
     if old.is_empty() {
@@ -310,7 +380,7 @@ fn edit_in(file: &Path, old: &str, new: &str) -> Result<Edited> {
         );
     }
     if !new.is_empty() {
-        check_chars(&new)?;
+        check_chars(&new, caps)?;
     }
     with_lock(file, |file| {
         let mut items = list_in(file);
@@ -335,12 +405,16 @@ fn edit_in(file: &Path, old: &str, new: &str) -> Result<Edited> {
                 old: stored,
             });
         }
-        let bytes = items.iter().map(|item| entry_bytes(item)).sum::<usize>()
-            - entry_bytes(&stored)
-            + entry_bytes(&new);
-        if bytes > MAX_BYTES {
+        let bytes = items
+            .iter()
+            .map(|item| entry_bytes(item))
+            .fold(0usize, |sum, n| sum.saturating_add(n))
+            .saturating_sub(entry_bytes(&stored))
+            .saturating_add(entry_bytes(&new));
+        let max_bytes = caps.bytes;
+        if bytes > max_bytes {
             bail!(
-                "memory is full: this edit would make {bytes} bytes of {MAX_BYTES}. Forget one first, with `old` and an empty `new`."
+                "memory is full: this edit would make {bytes} bytes of {max_bytes}. Forget one first, with `old` and an empty `new`."
             );
         }
         items[at] = new.clone();
@@ -361,25 +435,27 @@ fn normalize(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn check_chars(fact: &str) -> Result<()> {
+fn check_chars(fact: &str, caps: Caps) -> Result<()> {
     let chars = fact.chars().count();
-    if chars > MAX_CHARS {
+    let max_chars = caps.chars;
+    if chars > max_chars {
         bail!(
-            "this memory is {chars} characters, over the {MAX_CHARS} one entry may hold; save the short version"
+            "this memory is {chars} characters, over the {max_chars} one entry may hold; save the short version"
         );
     }
     Ok(())
 }
 
-fn check_room(items: &[String], bytes: usize) -> Result<()> {
-    if items.len() >= MAX_ITEMS {
+fn check_room(items: &[String], bytes: usize, caps: Caps) -> Result<()> {
+    let (max_items, max_bytes) = (caps.items, caps.bytes);
+    if items.len() >= max_items {
         bail!(
-            "memory is full: {MAX_ITEMS} entries. Forget one first, with `old` and an empty `new`, or /memory forget N."
+            "memory is full: {max_items} entries. Forget one first, with `old` and an empty `new`, or /memory forget N."
         );
     }
-    if bytes > MAX_BYTES {
+    if bytes > max_bytes {
         bail!(
-            "memory is full: this entry would make {bytes} bytes of {MAX_BYTES}. Forget one first, with `old` and an empty `new`, or /memory forget N."
+            "memory is full: this entry would make {bytes} bytes of {max_bytes}. Forget one first, with `old` and an empty `new`, or /memory forget N."
         );
     }
     Ok(())

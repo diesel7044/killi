@@ -78,9 +78,10 @@ impl Connection {
         fresh: bool,
         stuck: bool,
     ) -> Result<Self> {
-        let timeout = config
-            .tool_timeout_ms
-            .map_or(DEFAULT_TIMEOUT, Duration::from_millis);
+        let timeout = config.tool_timeout_ms.map_or_else(
+            || crate::limits::secs(crate::limits::get().mcp_timeout),
+            Duration::from_millis,
+        );
         let closed = Arc::new(AtomicBool::new(false));
         let transport = match (&config.command, &config.url) {
             (Some(command), _) => {

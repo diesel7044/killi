@@ -1,6 +1,8 @@
 use super::*;
 
-const BROWSER_TIMEOUT: Duration = Duration::from_secs(45);
+pub(super) fn browser_timeout() -> Duration {
+    crate::limits::secs(crate::limits::get().web_browser_timeout)
+}
 
 fn moli() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("KILLI_MOLI")
@@ -73,9 +75,20 @@ fn chrome() -> Option<PathBuf> {
     .find(|path| path.exists())
 }
 
+fn no_engine() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        "No browser engine found on this Mac.".into()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "No Chrome, Chromium, Edge or Brave found on PATH (or KILLI_CHROME).".into()
+    }
+}
+
 fn browser(url: &str, extra: &[String]) -> Result<(Command, PathBuf), String> {
     let Some(chrome) = chrome() else {
-        return Err("No Chrome, Chromium, Edge or Brave found on PATH (or KILLI_CHROME).".into());
+        return Err(no_engine());
     };
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -139,8 +152,20 @@ impl Drop for Running {
 }
 
 pub(super) async fn render(url: &str) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    let failure = match webkit::render(url).await {
+        Ok(dom) if !dom.trim().is_empty() => return Ok(dom),
+        Ok(_) => format!("WebKit returned nothing for {url}."),
+        Err(e) => e,
+    };
     if let Some(moli) = moli() {
         return moli_render(&moli, url).await;
+    }
+    if chrome().is_none() {
+        #[cfg(target_os = "macos")]
+        return Err(failure);
+        #[cfg(not(target_os = "macos"))]
+        return Err(no_engine());
     }
     chrome_render(url).await
 }
@@ -178,12 +203,12 @@ async fn moli_fetch(
         let _ = stderr.read_to_end(&mut said).await;
         (out, said)
     };
-    let output = tokio::time::timeout(BROWSER_TIMEOUT, read)
+    let output = tokio::time::timeout(browser_timeout(), read)
         .await
         .map_err(|_| {
             format!(
                 "Moli took more than {} s on {url}.",
-                BROWSER_TIMEOUT.as_secs()
+                browser_timeout().as_secs()
             )
         })?;
     drop(browser);
@@ -230,13 +255,13 @@ async fn chrome_render(url: &str) -> Result<String, String> {
             }
         }
     };
-    let timed_out = tokio::time::timeout(BROWSER_TIMEOUT, read).await.is_err();
+    let timed_out = tokio::time::timeout(browser_timeout(), read).await.is_err();
     drop(browser);
     let dom = String::from_utf8_lossy(&dom).into_owned();
     match (dom.trim().is_empty(), timed_out) {
         (true, true) => Err(format!(
             "The browser took more than {} s on {url}.",
-            BROWSER_TIMEOUT.as_secs()
+            browser_timeout().as_secs()
         )),
         (true, false) => Err(format!("The browser returned nothing for {url}.")),
         _ => Ok(dom),
@@ -244,8 +269,19 @@ async fn chrome_render(url: &str) -> Result<String, String> {
 }
 
 async fn capture(url: &str, file: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let failure = match webkit::capture(url, file).await {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
     if let Some(moli) = moli() {
         return moli_capture(&moli, url, file).await;
+    }
+    if chrome().is_none() {
+        #[cfg(target_os = "macos")]
+        return Err(failure);
+        #[cfg(not(target_os = "macos"))]
+        return Err(no_engine());
     }
     chrome_capture(url, file).await
 }
@@ -293,10 +329,10 @@ async fn chrome_capture(url: &str, file: &std::path::Path) -> Result<(), String>
                 Err(format!("The browser made no screenshot of {url}."))
             };
         }
-        if started.elapsed() > BROWSER_TIMEOUT {
+        if started.elapsed() > browser_timeout() {
             break Err(format!(
                 "The browser took more than {} s on {url}.",
-                BROWSER_TIMEOUT.as_secs()
+                browser_timeout().as_secs()
             ));
         }
     }

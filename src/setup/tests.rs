@@ -28,6 +28,7 @@ fn setup(root: &Path, tools: Vec<Value>) -> Setup {
         tools,
         settings,
         skills,
+        delegation: Rc::default(),
         memory: 0,
         notes: Vec::new(),
         defer_key: false,
@@ -74,10 +75,7 @@ async fn a_session_without_settings_takes_the_configured_defaults() {
     )
     .unwrap();
     let setup = Setup::new(config, root.path(), None, false).await.unwrap();
-    assert_eq!(
-        setup.settings.swarm_parallel,
-        crate::config::DEFAULT_SWARM_PARALLEL
-    );
+    assert_eq!(setup.settings.swarm_parallel, 0);
     assert_eq!(
         setup.settings.subagent_timeout,
         std::time::Duration::from_secs(crate::config::DEFAULT_SUBAGENT_TIMEOUT_MINUTES * 60)
@@ -333,6 +331,7 @@ fn resume_runs_on_the_logs_model_with_its_conversation() {
         tools: Vec::new(),
         settings,
         skills,
+        delegation: Rc::default(),
         memory: 0,
         notes: Vec::new(),
         defer_key: false,
@@ -386,6 +385,7 @@ fn every_session_gets_the_configured_backup_model() {
         tools: Vec::new(),
         settings,
         skills,
+        delegation: Rc::default(),
         memory: 0,
         notes: Vec::new(),
         defer_key: false,
@@ -469,6 +469,61 @@ fn reload_without_the_skill_tool_keeps_skills_out_of_the_prompt() {
 }
 
 #[tokio::test]
+async fn the_delegation_tools_are_always_offered_and_old_advisor_keys_still_parse() {
+    let root = crate::test_temp::TempDir::new("killi-setup-routes");
+    let _home = crate::test_temp::Home::set(root.path());
+    let models = r#"default_model = "test/model"
+
+[providers.test]
+type = "openai"
+api_key = "k"
+
+[models."test/model"]
+provider = "test"
+model = "model"
+"#;
+    let config: Config =
+        toml::from_str(&format!("advisor_model = \"test/model\"\n{models}")).unwrap();
+    let setup = Setup::new(config, root.path(), None, false).await.unwrap();
+    let names: Vec<&str> = setup
+        .tools
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .collect();
+    assert!(names.contains(&"agent"));
+    assert!(names.contains(&"agent_swarm"));
+    assert!(names.contains(&"agent_message"));
+    assert!(names.contains(&"advisor"));
+    assert!(
+        setup
+            .notes
+            .iter()
+            .any(|note| note.contains("no routes yet: /route"))
+    );
+
+    let config: Config = toml::from_str(&format!(
+        "{models}[routes.code]\npurpose = \"Writes code\"\nmodels = [\"test/model\"]\n"
+    ))
+    .unwrap();
+    let setup = Setup::new(config, root.path(), None, false).await.unwrap();
+    let agent = setup
+        .tools
+        .iter()
+        .find(|tool| tool["function"]["name"] == "agent")
+        .unwrap();
+    let description = agent["function"]["description"].as_str().unwrap();
+    assert!(description.contains("code - Writes code"), "{description}");
+    assert!(agent["function"]["parameters"]["properties"]["private_data"]["type"] == "boolean");
+    assert!(
+        agent["function"]["parameters"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("private_data"))
+    );
+}
+
+#[tokio::test]
 async fn an_advisor_gives_sessions_the_tool_and_an_advisor_pick_applies_to_the_next() {
     let root = crate::test_temp::TempDir::new("killi-setup-advisor");
     let _home = crate::test_temp::Home::set(root.path());
@@ -486,7 +541,9 @@ async fn an_advisor_gives_sessions_the_tool_and_an_advisor_pick_applies_to_the_n
     let mut setup = Setup::new(config, root.path(), None, false).await.unwrap();
     assert_eq!(advisors(&setup), 1);
     assert_eq!(setup.tools.last().unwrap()["function"]["name"], "advisor");
-    let agent = setup.start(Controls::default(), Rc::new(|_| {})).unwrap();
+    let agent = setup
+        .start(Controls::default(), std::rc::Rc::new(|_| {}))
+        .unwrap();
     assert!(agent.has_advisor_tool());
     drop(agent);
 
@@ -518,4 +575,22 @@ async fn an_advisor_gives_sessions_the_tool_and_an_advisor_pick_applies_to_the_n
         "{:?}",
         setup.notes
     );
+}
+
+#[test]
+fn set_place_picks_up_the_new_folders_skills() {
+    let root = std::env::temp_dir().join(format!("killi-setup-place-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    let app = root.join("app");
+    std::fs::create_dir_all(app.join(".git")).unwrap();
+    write_skill(&root, "outside");
+    write_skill(&app, "inside");
+    let mut setup = setup(&root, vec![crate::skills::definition()]);
+    assert!(setup.skills.iter().any(|s| s.name == "outside"));
+    setup.set_place(app.clone());
+    assert!(setup.skills.iter().any(|s| s.name == "inside"));
+    assert!(setup.settings.skills.iter().any(|s| s.name == "inside"));
+    assert_eq!(setup.cwd, app);
+    std::fs::remove_dir_all(root).unwrap();
 }

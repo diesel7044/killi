@@ -3,7 +3,7 @@ use super::*;
 impl Agent {
     pub(super) fn later(&mut self, args: &Value) -> tools::Output {
         if let Some(number) = crate::later::done_arg(args) {
-            return match crate::later::done(&self.ctx.cwd, number) {
+            return match crate::later::done(&self.ctx.cwd(), number) {
                 Ok(item) => {
                     tools::Output::ok(format!("Crossed off {number}: {item}")).brief("done")
                 }
@@ -19,9 +19,9 @@ impl Agent {
                 "later needs `note` (what, and where) or `done` (an item's number).",
             );
         };
-        match crate::later::add(&self.ctx.cwd, note) {
+        match crate::later::add(&self.ctx.cwd(), note) {
             Ok(open) => {
-                let items = crate::later::list(&self.ctx.cwd);
+                let items = crate::later::list(&self.ctx.cwd());
                 tools::Output::ok(format!(
                     "Noted for later; {open} open. The user sees the list with /later.\n{}",
                     crate::later::numbered(&items)

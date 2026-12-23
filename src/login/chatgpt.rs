@@ -24,8 +24,8 @@ use models::plan_models;
 use oauth::{authorize_url, identity, issued_client, prior_subject, wait_for_callback};
 
 pub use super::TokenError;
-pub use signin::{login, logout, offer};
-pub use token::{access_token, advice, signed_in};
+pub use signin::{login_for, logout, logout_for, offer};
+pub use token::{access_token_for, advice, signed_in};
 
 use super::Lock;
 
@@ -156,6 +156,18 @@ impl Credentials {
 
 fn credentials_path() -> PathBuf {
     killi_home().join("chatgpt.json")
+}
+
+pub(crate) fn credentials_path_for(provider: &str) -> PathBuf {
+    let profile = provider
+        .strip_prefix("chatgpt-")
+        .filter(|profile| !profile.is_empty());
+    match profile {
+        None => credentials_path(),
+        Some(name) => {
+            killi_home().join(format!("chatgpt-{}.json", crate::config::custom_name(name)))
+        }
+    }
 }
 
 fn oauth_error(body: &Value) -> &str {

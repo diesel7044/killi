@@ -7,7 +7,7 @@ impl Agent {
         for id in &missing {
             if let Some((text, is_error)) = self.partial_agents.get(id).cloned() {
                 let text = neutralize_reminder_tags(&text).into_owned();
-                let content = if text.len() > MAX_RESULT_BYTES {
+                let content = if text.len() > self.result_cap() {
                     self.shorten(&text)
                 } else {
                     text
@@ -36,7 +36,7 @@ impl Agent {
                             &partial.items,
                             &outputs,
                             &partial.logs,
-                            MAX_RESULT_BYTES,
+                            self.result_cap(),
                         )
                         .text,
                     )
@@ -81,21 +81,24 @@ impl Agent {
     }
 
     pub(super) fn shorten(&self, text: &str) -> String {
-        let head = truncate(text, 4096);
-        let mut tail_start = text.len() - 1024;
+        let cap = self.result_cap();
+        let head_limit = 6_000_usize.min(cap.saturating_mul(3) / 4).max(512);
+        let tail_limit = 2_000_usize.min(cap.saturating_mul(1) / 4).max(256);
+        let head = truncate(text, head_limit);
+        let mut tail_start = text.len().saturating_sub(tail_limit);
         while !text.is_char_boundary(tail_start) {
             tail_start += 1;
         }
         let saved = match tools::spill(&self.ctx, "result", text) {
-            Some(path) => format!(
-                "The full result is saved at {}; read it with offset and limit.",
-                path.display()
-            ),
-            None => "The full result could not be saved.".into(),
+            Some(path) => format!("the full result is saved at {}", path.display()),
+            None => "the full result could not be saved".into(),
         };
+        let omitted = text[head.len()..tail_start].chars().count();
+        let tokens = text.chars().count().div_ceil(2) as u64 + 4;
         format!(
-            "{head}\n\n[… {} characters omitted. {saved}]\n\n{}",
-            text[head.len()..tail_start].chars().count(),
+            "{head}\n\n[… {omitted} characters omitted of {} characters ({} bytes, about {tokens} tokens); {saved}. Read it with the read tool.]\n\n{}",
+            text.chars().count(),
+            text.len(),
             &text[tail_start..]
         )
     }
@@ -135,12 +138,15 @@ impl Agent {
     }
 
     fn append_message(&mut self, message: Value, meta: Option<Value>) -> Result<()> {
-        let mut entry = json!({"type": "message", "message": message});
+        let number = self.next_message_number;
+        self.next_message_number += 1;
+        let mut entry = json!({"type": "message", "n": number, "message": message});
         if let Some(meta) = meta {
             entry["tool"] = meta;
         }
         self.session.record(&entry)?;
         Rc::make_mut(&mut self.messages).push(message);
+        self.message_numbers.push(number);
         self.share();
         Ok(())
     }
@@ -148,7 +154,12 @@ impl Agent {
 
 impl Agent {
     pub(super) fn announce_goal(&mut self) -> Result<()> {
-        let current = self.controls.goal.borrow().clone();
+        let current = self
+            .controls
+            .goal
+            .borrow()
+            .clone()
+            .filter(|goal| !goal.armed());
         if current == self.goal_announced || self.depth > 0 {
             return Ok(());
         }
@@ -158,46 +169,6 @@ impl Agent {
         };
         self.push(json!({"role": "user", "content": note}))?;
         self.goal_announced = current;
-        Ok(())
-    }
-
-    pub fn retract(&mut self) -> Result<bool> {
-        let Some(prompt) = self.pending_prompt.take() else {
-            return Ok(false);
-        };
-        let end = prompt.at + prompt.count;
-        if prompt.count == 0
-            || self.messages.len() < end
-            || self.messages[prompt.at]["role"] != "user"
-        {
-            return Ok(false);
-        }
-        let mut kept = (*self.messages).clone();
-        kept.drain(prompt.at..end);
-        let recorded = self.session.record(&json!({
-            "type": "compaction",
-            "cause": {"retracted": prompt.at},
-            "messages": kept,
-        }));
-        if let Err(error) = recorded {
-            self.pending_prompt = Some(prompt);
-            return Err(error);
-        }
-        self.messages = Rc::new(kept);
-        self.accounted_messages = self.accounted_messages.min(prompt.at);
-        self.date.clear();
-        let mut notes = prompt.notes;
-        notes.append(&mut self.next_notes);
-        self.next_notes = notes;
-        self.share();
-        Ok(true)
-    }
-
-    pub(super) fn push_peer_notes(&mut self) -> Result<()> {
-        let notes: Vec<String> = self.controls.peer_notes.borrow_mut().drain(..).collect();
-        for note in notes {
-            self.push(json!({"role": "user", "content": note}))?;
-        }
         Ok(())
     }
 
@@ -232,10 +203,10 @@ pub(super) fn ends_unanswered(messages: &[Value]) -> bool {
         if message["role"] != "user" {
             return message["role"] == "tool";
         }
-        let summary = message["content"]
-            .as_str()
-            .is_some_and(|text| text.starts_with(crate::session::COMPACTED_MARK));
-
+        let summary = message["content"].as_str().is_some_and(|text| {
+            text.starts_with(crate::session::COMPACTED_MARK)
+                || text.starts_with(crate::session::KEPT_MARK)
+        });
         if message["content"].is_array()
             || (!summary && !crate::session::user_prompts(std::slice::from_ref(message)).is_empty())
         {

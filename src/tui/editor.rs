@@ -84,6 +84,18 @@ impl Editor {
         self.images.push(Image { label, url });
     }
 
+    pub fn insert_image(&mut self, label: String, url: String) {
+        self.insert(&label);
+        if let Some(number) = label
+            .strip_prefix("[Image #")
+            .and_then(|rest| rest.strip_suffix(']'))
+            .and_then(|number| number.parse().ok())
+        {
+            self.pasted = self.pasted.max(number);
+        }
+        self.images.push(Image { label, url });
+    }
+
     pub fn take_with_images(&mut self) -> (String, Vec<Image>) {
         let (text, images) = self.take_draft();
         self.remember(&text);

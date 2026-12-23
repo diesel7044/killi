@@ -121,6 +121,7 @@ fn one_shot(home: &Path, url: &str, backup: Option<&str>) -> Child {
         .env("HOME", home)
         .env("KILLI_NO_UPDATE_CHECK", "1")
         .env_remove("KILLI_PID")
+        .env_remove("KILLI_HOME")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

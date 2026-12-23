@@ -225,7 +225,24 @@ impl App {
         ));
         let dir = self.cwd.clone();
         self.image_gen = Some(Box::pin(async move {
-            let made = crate::image::generate(&settings, &prompt, &dir).await;
+            let made = crate::media::image_with(&settings, &prompt, &dir, None).await;
+            (prompt, made.map_err(|e| format!("{e:#}")))
+        }));
+    }
+
+    pub(in crate::tui) fn start_music(&mut self, prompt: String) {
+        if self.image_gen.is_some() {
+            self.notice("A generation is already running; /music again once it lands.");
+            return;
+        }
+        self.begin(Kind::Note);
+        self.commit(format!(
+            "{DIM}Generating music: {}…{RESET}",
+            text::sanitize(&prompt)
+        ));
+        let dir = self.cwd.clone();
+        self.image_gen = Some(Box::pin(async move {
+            let made = crate::media::music_with(&prompt, &dir).await;
             (prompt, made.map_err(|e| format!("{e:#}")))
         }));
     }

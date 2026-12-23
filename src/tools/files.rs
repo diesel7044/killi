@@ -2,7 +2,7 @@ use std::fs;
 
 use serde_json::Value;
 
-use super::{Context, MAX_BYTES, MAX_LINES, Output, is_binary, resolve};
+use super::{Context, Output, is_binary, max_bytes, max_line_chars, max_lines, resolve};
 use crate::llm::truncate;
 
 pub(super) mod atomic_write;
@@ -11,11 +11,18 @@ mod image;
 pub(super) use image::read_image;
 pub use image::{image_type, image_url_async};
 
-const MAX_LINE_CHARS: usize = 2000;
-
+#[cfg(test)]
 pub(super) const MAX_READ: u64 = 10 * 1024 * 1024;
 
+pub(super) fn max_read() -> u64 {
+    crate::limits::size_u64(crate::limits::get().read_max_bytes)
+}
+
 pub async fn read(ctx: &Context, args: &Value) -> Output {
+    read_with(ctx, args, max_read()).await
+}
+
+pub(super) async fn read_with(ctx: &Context, args: &Value, read_cap: u64) -> Output {
     let Some(path) = args.get("path").and_then(Value::as_str) else {
         return Output::error("read needs `path`.");
     };
@@ -32,7 +39,7 @@ pub async fn read(ctx: &Context, args: &Value) -> Output {
             "{path} is not a regular file (a device, FIFO or socket may block, or never end). Use bash (e.g. `cat`) to read it."
         ));
     }
-    if meta.len() > MAX_READ {
+    if meta.len() > read_cap {
         return Output::error(format!(
             "{path} is {} MB, too large to read whole. Search or read part of it with bash (`rg`/`grep`, `sed -n '1000,1100p'`, `head`, `tail`).",
             meta.len() / (1024 * 1024)
@@ -64,7 +71,10 @@ pub async fn read(ctx: &Context, args: &Value) -> Output {
             "Offset {offset} is beyond the end of {path} ({total} lines)."
         ));
     }
-    let limit = super::uint(args, "limit").map_or(MAX_LINES, |l| (l as usize).clamp(1, MAX_LINES));
+    let max_lines = max_lines();
+    let max_bytes = max_bytes();
+    let max_line_chars = max_line_chars();
+    let limit = super::uint(args, "limit").map_or(max_lines, |l| (l as usize).clamp(1, max_lines));
 
     let mut out = String::new();
     let mut entry = String::new();
@@ -72,20 +82,20 @@ pub async fn read(ctx: &Context, args: &Value) -> Output {
     let mut hit_bytes = false;
     for (i, line) in lines().enumerate().skip(offset - 1).take(limit) {
         entry.clear();
-        if line.len() > MAX_LINE_CHARS {
+        if line.len() > max_line_chars {
             use std::fmt::Write;
             let _ = writeln!(
                 entry,
                 "{}\t{}… [line truncated: {} chars]",
                 i + 1,
-                truncate(line, MAX_LINE_CHARS),
+                truncate(line, max_line_chars),
                 line.len()
             );
         } else {
             use std::fmt::Write;
             let _ = writeln!(entry, "{}\t{line}", i + 1);
         }
-        if !out.is_empty() && out.len() + entry.len() > MAX_BYTES {
+        if !out.is_empty() && out.len() + entry.len() > max_bytes {
             hit_bytes = true;
             break;
         }
@@ -98,7 +108,11 @@ pub async fn read(ctx: &Context, args: &Value) -> Output {
         _ => format!("lines {offset}-{last} of {total}"),
     };
     if last < total {
-        let why = if hit_bytes { " (50KB limit)" } else { "" };
+        let why = if hit_bytes {
+            format!(" ({}KB limit)", max_bytes / 1024)
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
             "[Showing lines {offset}-{last} of {total}{why}. Use offset={} to continue.]",
             last + 1

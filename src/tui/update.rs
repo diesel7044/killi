@@ -24,7 +24,8 @@ pub(super) struct Updates {
 
 impl Updates {
     pub(super) fn new() -> Self {
-        let off = std::env::var_os("KILLI_NO_UPDATE_CHECK").is_some_and(|v| !v.is_empty());
+        let off = update::own_build()
+            || std::env::var_os("KILLI_NO_UPDATE_CHECK").is_some_and(|v| !v.is_empty());
         Self {
             due: (!off).then(Instant::now),
             ..Self::default()
@@ -260,6 +261,12 @@ mod tests {
             app.picker.is_none() && app.updates.due.is_none(),
             "nothing more once one is installed"
         );
+    }
+
+    #[test]
+    fn our_own_build_has_no_update_check_due() {
+        assert!(update::own_build());
+        assert!(Updates::new().due.is_none());
     }
 
     #[test]

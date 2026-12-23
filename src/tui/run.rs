@@ -9,7 +9,10 @@ pub(super) use drive::{finish_snapshot, wants_recap};
 pub(super) use drive::{flush_recap, goal_turn, prompt_turn, wait_undo, wake_turn};
 #[cfg(test)]
 pub(super) use provider::provider_switch_notice;
-pub(super) use provider::{provider_add, provider_custom, provider_custom_add};
+pub(super) use provider::{
+    provider_add, provider_custom, provider_custom_add, provider_key_action, provider_key_add,
+    provider_key_add_named, provider_key_remove,
+};
 
 pub(super) async fn next_incoming(
     peers: &mut Option<mpsc::UnboundedReceiver<live::Incoming>>,
@@ -217,16 +220,20 @@ pub(super) async fn handle_command(
                 .next()
                 .is_some_and(|word| word == "parallel") =>
         {
-            let n = arg
+            let Some(n) = arg
                 .split_whitespace()
                 .nth(1)
                 .and_then(|value| value.parse::<usize>().ok())
-                .filter(|n| *n > 0);
-            let Some(n) = n else {
+            else {
                 app.error(
-                    "Use /swarm parallel <n> with n at least 1, for example /swarm parallel 16.",
+                    "Use /swarm parallel <n> with n a number (0 = default), for example /swarm parallel 16.",
                 );
                 return Ok(true);
+            };
+            let n = if n == 0 {
+                crate::config::DEFAULT_SWARM_PARALLEL
+            } else {
+                n
             };
             let path = crate::config::killi_home().join("config.toml");
             if let Err(e) = crate::config::set_swarm_parallel(&path, n) {
@@ -244,8 +251,7 @@ pub(super) async fn handle_command(
             pair::pair_command(app, agent, session, snapshots, keys, rx, arg).await?;
         }
         "swarm" => {
-            let was_on = app.controls.swarm.replace(true);
-            let result = prompt_turn(
+            prompt_turn(
                 app,
                 agent,
                 snapshots,
@@ -255,12 +261,7 @@ pub(super) async fn handle_command(
                 &mention::expand(cwd, arg),
                 images,
             )
-            .await;
-
-            if app.controls.swarm.get() {
-                app.controls.swarm.set(was_on);
-            }
-            result?;
+            .await?;
         }
         "undo" => {
             if agent.pair_active() {
@@ -416,7 +417,10 @@ pub(super) async fn handle_command(
             if !name.is_empty() {
                 app.next_input = Some(Input::McpAuth(name.to_string()));
             } else if session.mcp().is_empty() {
-                app.notice("No MCP servers are configured: add them to ~/.killi/mcp.json or the project's .mcp.json.");
+                app.notice(&format!(
+                    "No MCP servers are configured: add them to {}/mcp.json or the project's .mcp.json.",
+                    crate::config::place::display(&crate::config::killi_home())
+                ));
             } else {
                 let servers = session
                     .mcp()
@@ -444,10 +448,12 @@ pub(super) async fn handle_command(
                 app.start_image(settings, arg.to_string());
             }
         }
+        "music" if arg.is_empty() => app.error("Say what music to make: /music <prompt>."),
+        "music" => app.start_music(arg.to_string()),
         "web-search-config" if arg.is_empty() => app.open_search_picker(session.config()),
         "web-search-config" => {
             let provider = arg.to_lowercase();
-            if ["brave", "tavily", "keenable", "searxng"].contains(&provider.as_str()) {
+            if ["auto", "brave", "tavily", "keenable", "searxng"].contains(&provider.as_str()) {
                 app.search = Some(SearchFlow {
                     provider: None,
                     docker: None,
@@ -457,22 +463,53 @@ pub(super) async fn handle_command(
                 app.search_pick(&provider);
             } else {
                 app.error(
-                    "Pick brave, tavily, keenable or searxng; /web-search-config alone lists them.",
+                    "Pick auto, brave, tavily, keenable or searxng; /web-search-config alone lists them.",
                 );
             }
         }
         "model" if arg.is_empty() => app.open_model_picker(session.config(), ModelPick::Session),
         "model" => app.next_input = Some(Input::Model(arg.to_string())),
-        "provider" if arg.is_empty() => app.open_provider_picker(session.config()),
-        "provider" => app.provider_pick(arg),
+        "settings" => {
+            app.settings = Some(Settings::new());
+        }
+        "status" => {
+            let alias = agent.model_alias().to_string();
+            let client = agent.client();
+            app.begin(Kind::Note);
+            app.emit(Line::block(move |width| {
+                let mut rows = vec![fit(&title_rule("Status", width), width)];
+                rows.extend(
+                    status_rows(&alias, &client.model)
+                        .into_iter()
+                        .map(|row| fit(&row, width)),
+                );
+                rows
+            }));
+        }
+        "provider" => match parse_arg(arg) {
+            Ok((name, ProviderArg::Add)) if name.is_empty() => {
+                app.open_provider_picker(session.config())
+            }
+            Ok((name, ProviderArg::Add)) => app.provider_pick_with_config(&name, session.config()),
+            Ok((name, ProviderArg::AddKey)) => app.provider_add_key(session.config(), &name),
+            Ok((name, ProviderArg::Keys)) => app.provider_keys(session.config(), &name),
+            Ok((name, ProviderArg::RemoveKey(n))) => {
+                provider_key_remove(app, session, agent, &name, n)
+            }
+            Err(error) => app.error(&error),
+        },
         "backup-model" if arg.is_empty() => {
             app.open_model_picker(session.config(), ModelPick::Backup)
         }
         "backup-model" => app.next_input = Some(Input::BackupModel(arg.to_string())),
         "advisor" if arg.is_empty() => app.open_model_picker(session.config(), ModelPick::Advisor),
         "advisor" => app.next_input = Some(Input::Advisor(arg.to_string())),
+        "route" | "routes" | "agents" => {
+            app.route_local(arg);
+        }
         "effort" | "thinking" if arg.is_empty() => app.open_effort_picker(session.config()),
         "effort" | "thinking" => app.next_input = Some(Input::Effort(arg.to_lowercase())),
+        "until-done" => app.set_until_done(agent, arg),
         "theme" if arg.is_empty() => app.open_theme_picker(),
         "theme" => app.next_input = Some(Input::Theme(arg.to_string())),
         "reload" => match session.reload() {

@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 use crate::printer::{err, say};
 
 use super::{
-    Entry, MAX_TASK_TIMEOUT, MAX_TEXT, PID_VAR, Request, card, card_text, describe, follow, list,
+    Entry, MAX_TEXT, PID_VAR, Request, card, card_text, describe, follow, list, max_task_timeout,
     now, send, span, status_of, task_owner,
 };
 
@@ -237,12 +237,13 @@ pub(super) fn send_args(args: &[String]) -> Result<(String, bool, Option<u64>, O
         match word.as_str() {
             "--async" => quick = true,
             "--timeout" => {
+                let max = max_task_timeout();
                 let seconds = words
                     .next()
                     .and_then(|value| value.parse::<u64>().ok())
-                    .filter(|seconds| (1..=MAX_TASK_TIMEOUT).contains(seconds))
+                    .filter(|seconds| (1..=max).contains(seconds))
                     .ok_or_else(|| {
-                        anyhow!("--timeout takes a number of seconds, from 1 to {MAX_TASK_TIMEOUT}")
+                        anyhow!("--timeout takes a number of seconds, from 1 to {max}")
                     })?;
                 timeout = Some(seconds);
             }

@@ -33,10 +33,14 @@ pub const EXIT_PLAN_MODE: &str = "exit_plan_mode";
 pub const AGENT: &str = "agent";
 
 pub const AGENT_SWARM: &str = "agent_swarm";
-
+pub const GENERATE_IMAGE: &str = "generate_image";
+pub const GENERATE_MUSIC: &str = "generate_music";
 pub const SKILL: &str = "skill";
 
 pub const MCP: &str = "mcp";
+pub const RECALL: &str = "recall";
+
+pub const PROJECT: &str = "project";
 
 pub const ADVISOR: &str = "advisor";
 #[cfg(target_os = "macos")]
@@ -79,12 +83,14 @@ pub enum Route {
     Subagent,
 
     Swarm,
-
+    GenerateImage,
+    GenerateMusic,
     Skill,
 
     Mcp,
 
     McpNative,
+    Recall,
 
     Advisor,
 
@@ -115,6 +121,9 @@ pub fn route(name: &str, native: bool) -> Route {
         AGENT_SWARM => Route::Swarm,
         SKILL => Route::Skill,
         MCP => Route::Mcp,
+        GENERATE_IMAGE => Route::GenerateImage,
+        GENERATE_MUSIC => Route::GenerateMusic,
+        RECALL => Route::Recall,
         ADVISOR => Route::Advisor,
         #[cfg(target_os = "macos")]
         SKYDIVE => Route::Skydive,
@@ -160,9 +169,12 @@ mod tests {
         Route::ExitPlanMode,
         Route::Subagent,
         Route::Swarm,
+        Route::GenerateImage,
+        Route::GenerateMusic,
         Route::Skill,
         Route::Mcp,
         Route::McpNative,
+        Route::Recall,
         Route::Advisor,
         #[cfg(target_os = "macos")]
         Route::Skydive,
@@ -188,13 +200,16 @@ mod tests {
             Route::ExitPlanMode => 15,
             Route::Subagent => 16,
             Route::Swarm => 17,
-            Route::Skill => 18,
-            Route::Mcp => 19,
-            Route::McpNative => 20,
-            Route::Advisor => 21,
+            Route::GenerateImage => 18,
+            Route::GenerateMusic => 19,
+            Route::Skill => 20,
+            Route::Mcp => 21,
+            Route::McpNative => 22,
+            Route::Recall => 23,
+            Route::Advisor => 24,
             #[cfg(target_os = "macos")]
-            Route::Skydive => 22,
-            Route::Unknown => 22 + usize::from(cfg!(target_os = "macos")),
+            Route::Skydive => 25,
+            Route::Unknown => 25 + usize::from(cfg!(target_os = "macos")),
         }
     }
 
@@ -209,13 +224,13 @@ mod tests {
                 .unwrap()
                 .to_string(),
         );
-        names.push(MCP.to_string());
         names.push(
             crate::tools::advisor_definition()["function"]["name"]
                 .as_str()
                 .unwrap()
                 .to_string(),
         );
+        names.push(MCP.to_string());
         names.push(native_name("server", "tool"));
         names
     }

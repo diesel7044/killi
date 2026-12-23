@@ -1,5 +1,6 @@
+pub(crate) mod host;
 mod pipeline;
-mod process;
+pub(crate) mod process;
 mod running;
 mod tasks;
 
@@ -9,7 +10,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::{Context, MAX_BYTES, MAX_LINES, Output, spill};
+use super::{Context, Output, max_bytes, max_line_chars, max_lines, spill};
+#[cfg(test)]
+use super::{MAX_BYTES, MAX_LINE_CHARS, MAX_LINES};
+pub use host::Hosts;
+use host::{Label, local_label, probe, ssh_target};
 #[cfg(test)]
 use process::groups;
 use process::{Exit, Process, wait_for_group};
@@ -18,23 +23,59 @@ pub use running::Running;
 use running::waiting;
 pub use tasks::Tasks;
 
-const DEFAULT_TIMEOUT: u64 = 60;
-const MAX_TIMEOUT: u64 = 300;
-
 const MAX_SLEEP: f64 = 30.0;
 
 const WAKE_POLL: Duration = Duration::from_millis(100);
-
+#[cfg(test)]
 const MAX_CAPTURE: usize = 16 * 1024 * 1024;
-
+#[cfg(test)]
 const HEAD_CAPTURE: usize = MAX_BYTES;
-
+#[cfg(test)]
 const FINISHED_KEEP: usize = 1024 * 1024;
 
 const DRAIN: Duration = Duration::from_millis(20);
 
 const NO_OUTPUT: &str = "(no output)";
 
+pub(crate) fn default_timeout() -> u64 {
+    crate::limits::secs_value(crate::limits::get().bash_timeout)
+}
+
+pub(crate) fn max_timeout() -> u64 {
+    crate::limits::secs_value(crate::limits::get().bash_max_timeout)
+}
+
+fn max_capture() -> usize {
+    crate::limits::size(crate::limits::get().bash_capture_bytes)
+}
+
+fn finished_keep() -> usize {
+    crate::limits::size(crate::limits::get().bash_finished_keep_bytes)
+}
+
+#[derive(Clone, Copy)]
+struct OutputLimits {
+    lines: usize,
+    bytes: usize,
+    chars: usize,
+}
+
+impl OutputLimits {
+    fn configured() -> Self {
+        Self {
+            lines: max_lines(),
+            bytes: max_bytes(),
+            chars: max_line_chars(),
+        }
+    }
+
+    #[cfg(test)]
+    const UPSTREAM: Self = Self {
+        lines: MAX_LINES,
+        bytes: MAX_BYTES,
+        chars: MAX_LINE_CHARS,
+    };
+}
 const NO_OUTPUT_OK: &str = "(no output, exit code 0)";
 
 pub type Wake<'a> = &'a dyn Fn() -> bool;
@@ -68,11 +109,11 @@ fn leading_sleep(command: &str) -> Option<f64> {
 
 fn run_dir(ctx: &Context, cwd: Option<&str>) -> Result<PathBuf, String> {
     let Some(cwd) = cwd.filter(|c| !c.is_empty()) else {
-        return Ok(ctx.cwd.clone());
+        return Ok(ctx.cwd());
     };
     let dir = match cwd.strip_prefix("~/") {
         Some(rest) => crate::config::home().join(rest),
-        None => ctx.cwd.join(cwd),
+        None => ctx.cwd().join(cwd),
     };
     if dir.is_dir() {
         Ok(dir)
@@ -83,34 +124,50 @@ fn run_dir(ctx: &Context, cwd: Option<&str>) -> Result<PathBuf, String> {
 
 pub async fn bash(ctx: &Context, args: &Value, wake: Wake<'_>) -> Output {
     let Some(command) = args.get("command").and_then(Value::as_str) else {
-        return Output::error("bash needs `command`.");
+        return labelled(&local_label(), Output::error("bash needs `command`."));
     };
     let timeout = super::uint(args, "timeout")
-        .unwrap_or(DEFAULT_TIMEOUT)
-        .clamp(1, MAX_TIMEOUT);
+        .unwrap_or_else(default_timeout)
+        .clamp(1, max_timeout());
     let background = args
         .get("run_in_background")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if let Some(secs) = leading_sleep(command).filter(|&secs| !background && secs >= MAX_SLEEP) {
-        return Output::error(format!(
-            "Not run: `sleep {secs}` waits the whole time even if the job ends in a second. To wait for a background task, call task_output with `wait`: it returns the moment the task ends. For anything else, loop on the condition: `until <check>; do sleep 5; done`, with a `timeout`."
-        ));
+        return labelled(
+            &local_label(),
+            Output::error(format!(
+                "Not run: `sleep {secs}` waits the whole time even if the job ends in a second. To wait for a background task, call task_output with `wait`: it returns the moment the task ends. For anything else, loop on the condition: `until <check>; do sleep 5; done`, with a `timeout`."
+            )),
+        );
     }
     let dir = match run_dir(ctx, args.get("cwd").and_then(Value::as_str)) {
         Ok(dir) => dir,
-        Err(e) => return Output::error(e),
+        Err(e) => return labelled(&local_label(), Output::error(e)),
     };
+    let probe = probe(ctx.hosts.clone(), ssh_target(command));
     let mut process = match Process::spawn(&dir, command, ctx.read_only.get()) {
         Ok(process) => process,
-        Err(e) => return Output::error(format!("Could not start bash: {e}")),
+        Err(e) => {
+            return labelled(
+                &probe.await,
+                Output::error(format!("Could not start bash: {e}")),
+            );
+        }
     };
     if background {
-        let id = ctx.tasks.borrow_mut().add(command, process, 0);
-        return Output::ok(format!(
-            "Started background task {id}. Read its output with task_output."
-        ))
-        .brief(format!("task {id}"));
+        let label = probe.await;
+        let id = ctx
+            .tasks
+            .borrow_mut()
+            .add(command, process, 0, label.clone());
+        return labelled(
+            &label,
+            Output::ok(format!(
+                "Started background task {id}. Read its output with task_output."
+            ))
+            .brief(format!("task {id}")),
+        );
     }
 
     let _waiting = waiting(
@@ -119,14 +176,22 @@ pub async fn bash(ctx: &Context, args: &Value, wake: Wake<'_>) -> Output {
         process.output.clone(),
     );
     let started = Instant::now();
-    let exit = tokio::select! {
-        biased;
-        exit = process.wait(Duration::from_secs(timeout)) => exit,
-        () = until(wake) => None,
-    };
+    let (exit, label) = tokio::join!(
+        async {
+            tokio::select! {
+                biased;
+                exit = process.wait(Duration::from_secs(timeout)) => exit,
+                () = until(wake) => None,
+            }
+        },
+        probe,
+    );
     let Some(exit) = exit else {
-        let (text, shown) = take_output(ctx, &process, 0, false);
-        let id = ctx.tasks.borrow_mut().add(command, process, shown);
+        let (text, shown) = take_output(ctx, &process, 0, false, OutputLimits::configured());
+        let id = ctx
+            .tasks
+            .borrow_mut()
+            .add(command, process, shown, label.clone());
         let why = if wake() {
             format!(
                 "A message from the user is waiting, so it moved to background task {id} after {}s. Read it first; task_output with `wait` picks the wait up again, task_stop ends it.",
@@ -137,17 +202,24 @@ pub async fn bash(ctx: &Context, args: &Value, wake: Wake<'_>) -> Output {
                 "Still running after {timeout}s, so it moved to background task {id}. Use task_output to wait for it or read more, task_stop to end it."
             )
         };
-        return Output::ok(format!("{text}\n[{why}]")).brief(format!("still running → task {id}"));
+        return labelled(
+            &label,
+            Output::ok(format!("{text}\n[{why}]")).brief(format!("still running → task {id}")),
+        );
     };
     let failed = exit.failed();
-    let (mut text, shown) = take_output(ctx, &process, 0, failed);
+    let (mut text, shown) = take_output(ctx, &process, 0, failed, OutputLimits::configured());
     let lines = match text.lines().count() {
         _ if text == NO_OUTPUT => "no output".to_string(),
         1 => "1 line".to_string(),
         n => format!("{n} lines"),
     };
     let left = if process.running() {
-        Some(ctx.tasks.borrow_mut().add(command, process, shown))
+        Some(
+            ctx.tasks
+                .borrow_mut()
+                .add(command, process, shown, label.clone()),
+        )
     } else {
         None
     };
@@ -166,10 +238,23 @@ pub async fn bash(ctx: &Context, args: &Value, wake: Wake<'_>) -> Output {
         output.text.push_str(&format!("\n[What it started is still running, as background task {id}; task_output with `wait` returns when it ends, task_stop ends it.]"));
         output.brief.push_str(&format!(" · left task {id}"));
     }
-    output
+    labelled(&label, output)
 }
 
-fn take_output(ctx: &Context, process: &Process, from: usize, failed: bool) -> (String, usize) {
+fn labelled(label: &Label, output: Output) -> Output {
+    Output {
+        text: format!("{label}\n{}", output.text),
+        ..output
+    }
+}
+
+fn take_output(
+    ctx: &Context,
+    process: &Process,
+    from: usize,
+    failed: bool,
+    limits: OutputLimits,
+) -> (String, usize) {
     let captured = process.output.lock().expect("output lock");
     let start = from
         .saturating_sub(captured.dropped)
@@ -183,22 +268,28 @@ fn take_output(ctx: &Context, process: &Process, from: usize, failed: bool) -> (
             .len()
             .saturating_sub(captured.dropped)
             .min(captured.bytes.len());
-        let mut bytes = Vec::with_capacity(captured.head.len() + captured.bytes.len() - overlap);
+        let mut bytes = Vec::with_capacity(
+            captured
+                .head
+                .len()
+                .saturating_add(captured.bytes.len())
+                .saturating_sub(overlap),
+        );
         bytes.extend_from_slice(&captured.head);
         bytes.extend_from_slice(&captured.bytes[overlap..]);
         let text = String::from_utf8_lossy(&bytes);
-        return (failed_tail(ctx, &text, missing), read_to);
+        return (failed_tail(ctx, &text, missing, limits), read_to);
     }
     let text = String::from_utf8_lossy(&captured.bytes[start..]);
-    (tail(ctx, &text, lost), read_to)
+    (tail(ctx, &text, lost, limits), read_to)
 }
 
 pub async fn task_output(ctx: &Context, args: &Value, wake: Wake<'_>) -> Output {
     let Some(id) = super::uint(args, "id").map(|id| id as u32) else {
         return Output::error("task_output needs `id`.");
     };
-    let wait = super::uint(args, "wait").unwrap_or(0).min(MAX_TIMEOUT);
-    let (exit_rx, started, pgid, what, output) = {
+    let wait = super::uint(args, "wait").unwrap_or(0).min(max_timeout());
+    let (exit_rx, started, pgid, what, output, label) = {
         let tasks = ctx.tasks.borrow();
         let Some(task) = tasks.list.get(&id) else {
             return Output::error(format!("No background task {id}."));
@@ -210,6 +301,7 @@ pub async fn task_output(ctx: &Context, args: &Value, wake: Wake<'_>) -> Output 
             task.process.pgid,
             what,
             task.process.output.clone(),
+            task.label.clone(),
         )
     };
     let mut interrupted = false;
@@ -225,7 +317,13 @@ pub async fn task_output(ctx: &Context, args: &Value, wake: Wake<'_>) -> Output 
     let task = tasks.list.get_mut(&id).expect("task exists");
     let exit = task.process.exit();
     let failed = exit.is_some_and(Exit::failed);
-    let (text, read_to) = take_output(ctx, &task.process, task.read_to, failed);
+    let (text, read_to) = take_output(
+        ctx,
+        &task.process,
+        task.read_to,
+        failed,
+        OutputLimits::configured(),
+    );
     task.read_to = read_to;
     task.release();
     let status = match exit {
@@ -255,12 +353,13 @@ pub async fn task_output(ctx: &Context, args: &Value, wake: Wake<'_>) -> Output 
         body.push_str("\n[Stopped waiting: a message from the user is waiting. Read it first; task_output with `wait` picks the wait up again.]");
     }
     let text = format!("{status}\n{body}");
-    if failed {
+    let output = if failed {
         Output::error(text)
     } else {
         Output::ok(text)
     }
-    .brief(status)
+    .brief(status);
+    labelled(&label, output)
 }
 
 pub fn task_stop(ctx: &Context, args: &Value) -> Output {
@@ -283,16 +382,14 @@ fn first_line(text: &str) -> &str {
     crate::llm::truncate(text.lines().next().unwrap_or_default(), 80)
 }
 
-const MAX_LINE_CHARS: usize = 2000;
-
-fn over_by(line: &str) -> Option<usize> {
-    (line.len() > MAX_LINE_CHARS)
-        .then(|| line.char_indices().nth(MAX_LINE_CHARS).map(|(at, _)| at))
+fn over_by(line: &str, chars: usize) -> Option<usize> {
+    (line.len() > chars)
+        .then(|| line.char_indices().nth(chars).map(|(at, _)| at))
         .flatten()
 }
 
-fn cut_start(line: &str) -> Cow<'_, str> {
-    match over_by(line) {
+fn cut_start(line: &str, limits: OutputLimits) -> Cow<'_, str> {
+    match over_by(line, limits.chars) {
         Some(end) => Cow::Owned(format!(
             "{}… [line truncated: {} chars]",
             &line[..end],
@@ -302,15 +399,15 @@ fn cut_start(line: &str) -> Cow<'_, str> {
     }
 }
 
-fn cut_end(line: &str) -> Cow<'_, str> {
-    if over_by(line).is_none() {
+fn cut_end(line: &str, limits: OutputLimits) -> Cow<'_, str> {
+    if over_by(line, limits.chars).is_none() {
         return Cow::Borrowed(line);
     }
     let chars = line.chars().count();
-
+    let max = limits.chars;
     let start = line
         .char_indices()
-        .nth(chars - MAX_LINE_CHARS)
+        .nth(chars - max)
         .map_or(line.len(), |(at, _)| at);
     Cow::Owned(format!(
         "[line truncated: {chars} chars] …{}",
@@ -318,21 +415,23 @@ fn cut_end(line: &str) -> Cow<'_, str> {
     ))
 }
 
-fn tail(ctx: &Context, output: &str, dropped: usize) -> String {
+fn tail(ctx: &Context, output: &str, dropped: usize, limits: OutputLimits) -> String {
     let output = output.trim_end_matches('\n');
     if output.is_empty() {
         return NO_OUTPUT.into();
     }
     let total = output.bytes().filter(|&b| b == b'\n').count() + 1;
     let mut lines: Vec<Cow<'_, str>> = Vec::new();
-    let (mut bytes, mut cut) = (0, false);
+    let (mut bytes, mut cut) = (0usize, false);
+    let (max_lines, max_bytes) = (limits.lines, limits.bytes);
     for line in output.rsplit('\n') {
-        let line = cut_start(line);
-        let next = line.len() + 1;
-        if lines.len() == MAX_LINES || (bytes + next > MAX_BYTES && !lines.is_empty()) {
+        let line = cut_start(line, limits);
+        let next = line.len().saturating_add(1);
+        if lines.len() == max_lines || (bytes.saturating_add(next) > max_bytes && !lines.is_empty())
+        {
             break;
         }
-        bytes += next;
+        bytes = bytes.saturating_add(next);
         cut |= matches!(line, Cow::Owned(_));
         lines.push(line);
     }
@@ -365,16 +464,19 @@ fn tail(ctx: &Context, output: &str, dropped: usize) -> String {
     )
 }
 
-fn failed_tail(ctx: &Context, output: &str, missing: usize) -> String {
+fn failed_tail(ctx: &Context, output: &str, missing: usize, limits: OutputLimits) -> String {
     let output = output.trim_end_matches('\n');
     if output.is_empty() {
         return NO_OUTPUT.into();
     }
     let total = output.bytes().filter(|&b| b == b'\n').count() + 1;
-    if total <= MAX_LINES
-        && output.len() <= MAX_BYTES
+    let (max_lines, max_bytes) = (limits.lines, limits.bytes);
+    if total <= max_lines
+        && output.len() <= max_bytes
         && missing == 0
-        && !output.split('\n').any(|line| over_by(line).is_some())
+        && !output
+            .split('\n')
+            .any(|line| over_by(line, limits.chars).is_some())
     {
         return output.to_string();
     }
@@ -398,36 +500,37 @@ fn failed_tail(ctx: &Context, output: &str, missing: usize) -> String {
         String::new()
     };
     let separator = "\n[... output omitted ...]\n";
-    let body_budget = MAX_BYTES - separator.len();
-    let line_budget = MAX_LINES - 1;
+    let body_budget = max_bytes.saturating_sub(separator.len());
+    let line_budget = max_lines - 1;
     let mut head: Vec<Cow<'_, str>> = Vec::new();
-    let (mut head_bytes, mut head_end) = (0, 0);
+    let (mut head_bytes, mut head_end) = (0usize, 0usize);
     for line in output.split('\n') {
-        let kept = cut_start(line);
-        let next = kept.len() + usize::from(!head.is_empty());
+        let kept = cut_start(line, limits);
+        let next = kept.len().saturating_add(usize::from(!head.is_empty()));
         if head.len() == line_budget / 2
-            || (!head.is_empty() && head_bytes + next > body_budget / 2)
+            || (!head.is_empty() && head_bytes.saturating_add(next) > body_budget / 2)
         {
             break;
         }
-        head_bytes += next;
-        head_end += line.len() + 1;
+        head_bytes = head_bytes.saturating_add(next);
+        head_end = head_end.saturating_add(line.len().saturating_add(1));
         head.push(kept);
     }
     let mut tail: Vec<Cow<'_, str>> = Vec::new();
-    let (mut tail_bytes, mut end) = (0, output.len());
+    let (mut tail_bytes, mut end) = (0usize, output.len());
     if head.len() < total {
         for line in output.rsplit('\n') {
-            let kept = cut_end(line);
-            let next = kept.len() + usize::from(!tail.is_empty());
-            if end - line.len() < head_end
+            let kept = cut_end(line, limits);
+            let next = kept.len().saturating_add(usize::from(!tail.is_empty()));
+            if end.saturating_sub(line.len()) < head_end
                 || tail.len() == line_budget - head.len()
-                || (!tail.is_empty() && tail_bytes + next > body_budget - head_bytes)
+                || (!tail.is_empty()
+                    && tail_bytes.saturating_add(next) > body_budget.saturating_sub(head_bytes))
             {
                 break;
             }
-            tail_bytes += next;
-            end -= line.len() + 1;
+            tail_bytes = tail_bytes.saturating_add(next);
+            end = end.saturating_sub(line.len().saturating_add(1));
             tail.push(kept);
         }
     } else if total > 1 {
@@ -436,7 +539,7 @@ fn failed_tail(ctx: &Context, output: &str, missing: usize) -> String {
             head.join("\n")
         );
     } else {
-        tail.push(cut_end(output));
+        tail.push(cut_end(output, limits));
     }
     tail.reverse();
     format!(

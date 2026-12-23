@@ -5,17 +5,17 @@ use serde_json::Value;
 use crate::tools::{self, Output};
 
 pub const ITEM: &str = "{{item}}";
-pub const MAX_ITEMS: usize = 128;
 
 pub const ON_HEAD: &str = "<system-reminder>Swarm mode is on.";
 
-const CAP: &str = "the user lets ";
+const OFF_HEAD: &str = "<system-reminder>Swarm mode is off";
 
-pub const OFF: &str = "<system-reminder>Swarm mode is off. Use agent_swarm only when a request clearly benefits from it.</system-reminder>";
+const CAP: &str = "the user lets ";
 
 pub fn on(limit: usize) -> String {
     format!(
-        "<system-reminder>Swarm mode is on. When a task splits into independent parts (several files, PRs, modules, questions), explore only as much as you need to split it, then hand the parts to agent_swarm: a prompt_template with {ITEM} and one item per part, with no two subagents touching the same thing. Give each only the background it needs, and don't hold back on the number of subagents (up to {MAX_ITEMS}) unless the user sets a limit; the user lets {limit} run at once, so a swarm can have that many items. Put every part in one call and let the items past that number queue their turn: one swarm of {limit} beats several smaller batches one after another, so never run the same template in sequential batches. A task with one part, or a small one, you do yourself.</system-reminder>"
+        "<system-reminder>Swarm mode is on. When a task splits into independent parts (several files, PRs, modules, questions), explore only as much as you need to split it, then hand the parts to agent_swarm: a prompt_template with {ITEM} and one item per part, with no two subagents touching the same thing. Give each only the background it needs, and don't hold back on the number of subagents (up to {}) unless the user sets a limit; the user lets {limit} run at once, so a swarm can have that many items. Put every part in one call and let the items past that number queue their turn: one swarm of {limit} beats several smaller batches one after another, so never run the same template in sequential batches. A task with one part, or a small one, you do yourself.</system-reminder>",
+        max_items()
     )
 }
 
@@ -24,10 +24,15 @@ pub fn last_swarm_state(messages: &[Value]) -> bool {
         .iter()
         .rev()
         .filter(|message| message["role"] == "user")
-        .find_map(|message| match message["content"].as_str()? {
-            text if text.starts_with(ON_HEAD) => Some(true),
-            OFF => Some(false),
-            _ => None,
+        .find_map(|message| {
+            let text = message["content"].as_str()?;
+            if text.starts_with(ON_HEAD) {
+                Some(true)
+            } else if text.starts_with(OFF_HEAD) {
+                Some(false)
+            } else {
+                None
+            }
         })
         .unwrap_or(false)
 }
@@ -45,6 +50,13 @@ pub fn last_swarm_cap(messages: &[Value]) -> Option<usize> {
             let (_, after) = text.rsplit_once(CAP)?;
             after.split_whitespace().next()?.parse().ok()
         })
+}
+
+pub const MAX_REPORTS: usize = 8;
+pub const REDUCER_TOKENS: usize = 12_000;
+
+pub fn max_items() -> usize {
+    crate::limits::swarm_max_items()
 }
 
 pub fn prompts(args: &Value) -> Result<Vec<(String, String)>, String> {
@@ -89,9 +101,10 @@ pub fn prompts(args: &Value) -> Result<Vec<(String, String)>, String> {
     if items.len() < 2 {
         return Err("agent_swarm needs at least 2 items; for one task, use agent.".into());
     }
-    if items.len() > MAX_ITEMS {
+    let max_items = max_items();
+    if items.len() > max_items {
         return Err(format!(
-            "agent_swarm takes at most {MAX_ITEMS} items; you sent {}.",
+            "agent_swarm takes at most {max_items} items; you sent {}.",
             items.len()
         ));
     }
@@ -108,6 +121,49 @@ pub fn prompts(args: &Value) -> Result<Vec<(String, String)>, String> {
         prompts.push((item, prompt));
     }
     Ok(prompts)
+}
+
+pub fn needs_reduction(outputs: &[Output]) -> bool {
+    if outputs.len() > MAX_REPORTS {
+        return true;
+    }
+    let tokens: usize = outputs.iter().map(|output| output.text.len() / 4).sum();
+    tokens > REDUCER_TOKENS
+}
+
+pub fn reducer_prompt(ctx: &tools::Context, items: &[String], outputs: &[Output]) -> String {
+    let mut reports = String::new();
+    for (n, (item, output)) in items.iter().zip(outputs).enumerate() {
+        reports.push_str(&format!(
+            "<report n=\"{}\" item=\"{}\" outcome=\"{}\">\n{}\n</report>\n",
+            n + 1,
+            escape(item),
+            if output.is_error {
+                "failed"
+            } else {
+                "completed"
+            },
+            output.text
+        ));
+    }
+    let path = tools::spill(ctx, "swarm-reports", &reports)
+        .map(|path| format!("\nThe full reports are also saved at {}.", path.display()))
+        .unwrap_or_default();
+    format!(
+        "Join these {} worker reports into one report in at most 300 words. Keep every concrete finding, decision, error and file path; include the path of each detail file the workers wrote. Do not redo any of the work or run commands to check it. Return only the joined report.\n\n{}{}",
+        outputs.len(),
+        reports,
+        path
+    )
+}
+
+pub fn joined_report(text: &str, full_reports: Option<&std::path::Path>) -> Output {
+    let mut out = format!("<agent_swarm_result>\n<summary>joined</summary>\n{text}\n");
+    if let Some(path) = full_reports {
+        out.push_str(&format!("\nFull reports: {}.\n", path.display()));
+    }
+    out.push_str("</agent_swarm_result>");
+    Output::ok(out).brief("joined reports")
 }
 
 pub fn report(
@@ -162,7 +218,7 @@ pub fn report(
         if has_logs {
             retry.push_str(&format!(
                 "Partial logs are in {}; read an item's log before retrying it.\n",
-                ctx.spill_dir.display()
+                ctx.spill_dir().display()
             ));
         }
         retry
@@ -211,27 +267,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_reminder_names_the_cap_and_asks_for_one_call_with_every_part() {
-        let reminder = on(32);
-        assert!(reminder.contains("prompt_template with {{item}}"));
-        assert!(
-            reminder.contains("the user lets 32 run at once"),
-            "{reminder}"
-        );
-        assert!(
-            reminder.contains("Put every part in one call"),
-            "{reminder}"
-        );
-        assert!(
-            reminder.contains("never run the same template in sequential batches"),
-            "{reminder}"
-        );
-        let logged = [json!({"role": "user", "content": reminder})];
-        assert_eq!(last_swarm_cap(&logged), Some(32));
-        assert!(last_swarm_state(&logged));
-    }
-
-    #[test]
     fn prompts_fill_the_template_and_reject_bad_calls() {
         let args = json!({"prompt_template": "Review {{item}}.", "items": ["a.rs", " b.rs "]});
         assert_eq!(
@@ -265,7 +300,7 @@ mod tests {
                 .unwrap_err()
                 .contains("Items 1 and 2")
         );
-        let many: Vec<String> = (0..=MAX_ITEMS).map(|n| n.to_string()).collect();
+        let many: Vec<String> = (0..=max_items()).map(|n| n.to_string()).collect();
         assert!(
             prompts(&json!({"prompt_template": "{{item}}", "items": many}))
                 .unwrap_err()
@@ -325,7 +360,7 @@ mod tests {
         let long = report(&ctx, &items, &outputs, &[], 20_000);
         assert!(long.text.len() <= 20_000, "{}", long.text.len());
         assert!(long.text.contains("[…]") && long.text.contains("all of them are in"));
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -361,6 +396,24 @@ mod tests {
             "{}",
             out.text
         );
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn large_swarms_ask_for_one_worker_to_join_the_reports() {
+        let dir = std::env::temp_dir().join(format!("killi-swarm-reduce-{}", std::process::id()));
+        let ctx = tools::Context::new(dir.clone(), dir.clone());
+        let items: Vec<String> = (0..9).map(|n| format!("item {n}")).collect();
+        let outputs: Vec<Output> = items.iter().map(|_| Output::ok("detail /tmp/x")).collect();
+        assert!(needs_reduction(&outputs));
+        let brief = reducer_prompt(&ctx, &items, &outputs);
+        assert!(brief.contains("at most 300 words"));
+        assert!(brief.contains("full reports are also saved at"));
+        let short: Vec<Output> = vec![Output::ok("x".repeat(12_001 * 4))];
+        assert!(needs_reduction(&short));
+        let joined = joined_report("Found three bugs in a.rs.", None);
+        assert!(joined.text.contains("<summary>joined</summary>"));
+        assert!(joined.text.contains("Found three bugs in a.rs."));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

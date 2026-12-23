@@ -1,62 +1,88 @@
 # Changelog
 
-Notable changes to killi. `install.sh` and `killi update` always install the latest release
-from [`releases/`](releases); the versions below match `Cargo.toml`.
+Notable changes to killi, newest first. The versions below match `Cargo.toml`.
 
-## Unreleased
+## 0.15.1+fork.1 (2026-12-23)
 
-## 0.15.1 — 2026-12-23
+- Moved onto upstream 0.15.1: their functions as they wrote them (`/skydive` instead of `/computer-use`, the new banner, the advisor's fix), ours on top. The advisor's fix goes through our model resolver and routes.
+- A worker whose model fails (quota used up, no access, server error, silence, timeout) goes on with the next fallback of its route, all of them in order; the reset time a provider names ("resets in 14d 23h") is read, and the model is not asked again before it, but at most for six hours, so an account that was topped up comes back by itself. Listing the sessions no longer deletes the file that remembers it.
+
+## Upstream 0.15.1 - 2026-12-23
 
 - Advisor and orchestrator requests now forbid tool calls while keeping tool definitions needed to replay history. Tool-only, empty and output-truncated replies report the actual problem instead of `no answer`, and their provider usage is still billed and logged.
 
-## 0.15.0 — 2026-12-23
+## Upstream 0.15.0 - 2026-12-23
 
 - `/skydive` replaces `/computer-use` on macOS 14+: a voice panel above every app listens, and the agent opens apps, clicks and types for you. The open panel is the permission, so there is no approval prompt per action and no bundle id to name; closing it (`/skydive` again, its close button) revokes access. Mute and stop are on the panel; Esc twice stops the task. `/skydive zh-CN` picks the language.
 - The `computer` tool is now `skydive` and has an `open` action. `/computer-use` and `KILLI_COMPUTER_APP` are gone.
 - The large banner logo is uppercase `KILLI` again, drawn in the same half blocks with the one-pixel bevel shadow and smooth gradient, ten rows tall and thirty-seven columns wide so windows from 72 columns up still get the full logo.
 
-## 0.14.3 — 2026-12-23
+## Upstream 0.14.3 - 2026-12-23
 
 - The banner's logo is a semibold lowercase `killi` drawn in half blocks with a one-pixel bevel shadow, ten rows tall like the 0.14.2 logo but with clean letterforms and a smooth left-to-right gradient; the lines beside it sit centered. `scripts/frames.py` and `scripts/screenshot.py` draw half blocks as the terminal does.
 
-## 0.14.2 — 2026-12-23
+## Upstream 0.14.2 - 2026-12-23
 
 - An `advisor` log entry carries `stage`: `plan` or `review` for the orchestrator's automatic calls, `tool` for the model's own `advisor` call. `scripts/sessions.py` counts them per stage; entries from older versions read as unknown.
 - The startup banner hides the model, folder and setup detail lines, enlarges the KILLI logo, and gives the idle turning mark more room (up to 28 rows).
 
-## 0.14.1 — 2026-12-22
+## 0.14.1+fork.1 (2026-12-23)
+
+- Moved onto upstream 0.14.1: every function of the original is kept, and only our changes that the original lacks stand on top. A version with a `+` is our own build: it never checks for updates, and `killi update` says so and installs nothing.
+- Came back from the original, whole: Pair mode (`/pair`, the pair roles and their tests), the advisor (`/advisor`, the `advisor` tool, `advisor_model` and `advisor_orchestrate`) and the new orchestrator.
+- Joined into one function, in the original's shape: models (our window, key and capability extras in upstream's `Model`, one `Capabilities` resolved from defaults, the provider's `/models`, `catalog_capabilities` and `capabilities`); subagents and swarms (our routes decide the model, upstream's shared turn budget admits and settles them); the advisor and Pair (through our model resolver, so `#N`/`#name` pins, keys and learned windows work, and a `public_only` model is refused with one notice); state kept through compaction (one place, ours); `/goal` and `/until-done` (one goal with one state: until-done is a flag on the goal, so one chip and one description show text, state, deadline and the flag, and a goal made from a request never blocks leaving); limits (`max_turn_*` in `[agent]`, ours in `[limits]`); the tool list (upstream's tools plus `recall`, `generate_image` and `generate_music`).
+- Stayed as ours: `[limits]`, several and named keys per provider with `#N` pins, routes and always-on delegation, `public_only`, `slots`, `global_max_subagents`, `swarm_max_items`, thinking levels with token ceilings and Ctrl+G, the model room and compaction, `recall`, windows from `/models`, models.dev and learned limits, `media.rs` with `generate_image`/`generate_music`, `/settings`, `/status`, `/help <command>`, the `[HOST | OS]` line, JSON replies without a stream, bash found on PATH, and our text of the system prompt.
+- Swarm's on/off switch stays removed: delegation is always on.
+- Web search works without an account, through several open sources.
+- Pages are read in plain Rust; macOS's own WebKit is used only for pages built by scripts.
+- The routes menu is repaired.
+- A message waiting in the queue can be taken back with Up or Ctrl+X.
+- After compaction the whole context is 45,000 tokens, so the next one comes later.
+- killi's home folder comes from KILLI_HOME, or the standard folder when it is unset.
+
+## Upstream 0.14.1 - 2026-12-22
 
 - `advisor_model` now orchestrates every session by default: the advisor reads the conversation before each root turn and before the turn ends, hands the agent its next task and reviews the result (up to three reviews a turn, none while background work runs or the reply asks the user something). A session whose advisor is unset, can't answer or fails goes on without it after one notice; `advisor_orchestrate = false` keeps only the `advisor` tool.
 
-## 0.14.0 — 2026-12-22
+## Upstream 0.14.0 - 2026-12-22
 
 - Models now resolve an explicit capability matrix: tool use, image input, thinking, always-thinking, Fast and Persistent support. Provider sync updates its own `catalog_capabilities` layer without replacing user overrides; text-only models stay usable for advisors but cannot drive root agents, subagents or Pair roles.
 - `/goal` is a persisted state machine: working, resting, blocked and done, with an optional deadline and reason. State survives compaction and resume, passed deadlines block work until extended or removed, and only a working goal blocks exits or automatic wakes.
 - New `[agent] max_turn_seconds`, `max_turn_tokens`, `max_turn_requests` and `max_turn_subagents` bound one root turn and its advisor, fallback, compaction, subagents, swarm and Pair work together. Unset or `0` leaves each limit unlimited.
-## 0.13.4 — 2026-12-22
+## Upstream 0.13.4 - 2026-12-22
 
 - Session-init and `/new` banners now run a ttfx-inspired specular highlight across the full logo or compact wordmark, then return to the normal gradient.
 
-## 0.13.3 — 2026-12-21
+## Upstream 0.13.3 - 2026-12-21
 
 - Recap content now sits below its heading instead of sharing the heading row.
 - The default terminal UI is quieter: muted accents, softer bands and rules, a less bright banner, and reduced ember and mark lighting. Warning and error states remain distinct.
 - Removed non-critical source comments while preserving safety and task markers.
 
-## 0.13.2 — 2026-12-20
+## Upstream 0.13.2 - 2026-12-20
 
 - Swarm mode now shows `{{item}}` correctly and accepts unambiguous `{item}` shorthand.
 - HTTP 400/403 responses with an explicit `insufficient_quota` code or type now report a spent quota. Retry rules are unchanged.
 - `scripts/sessions.py` includes failures before the first usage record, preserves full diagnostics in JSON, and corrects reasoning retention and cache statistics when fields are missing.
 
-## 0.13.1 — 2026-12-20
+## Upstream 0.13.1 - 2026-12-20
 
 - Completed tool calls now show a tool-specific symbol instead of the same tick: files, edits, shell commands, searches, web requests, memory, subagents, skills, MCP and computer control each have their own mark. Failures keep the cross and running calls keep their spinner.
 
-## 0.13.0 — 2026-12-20
+## Upstream 0.13.0 - 2026-12-20
 
 - On macOS 14+, use `/computer-use once com.apple.TextEdit` to let a vision model work with TextEdit for one turn. Omit `once` for the current session. `/computer-use` shows status and `/computer-use off` revokes access.
 - Each action requires approval and shares a screenshot of the selected foreground window with the next model request. Screenshots stay out of session history; typed text and model replies do not. Avoid sensitive windows.
+
+## 0.13.0 (2026-12-22), fork
+
+- Every fixed limit and timeout is a `[limits]` key in `~/.killi/config.toml`: a missing key or 0 means no limit, a number sets it, a misspelt key fails at start. Tool descriptions state what is in force, e.g. "Seconds; no limit by default".
+- A provider can hold several API keys (`api_keys`, `api_key_envs`, `[[providers.NAME.keys]]`) with failover or rotation between them, and a model alias can pin one with a `#N` suffix.
+- Thinking is the model's own levels with a token ceiling of ours, Ctrl+G ends a thought early, and each model's context has a `room` (window, compaction point, summary, verbatim tail, after compaction) driven by `[compaction]` and `[models."X"]`; the `recall` tool reads earlier messages back by number.
+- A window or image input the entry does not set comes from the provider's `/models`, then models.dev's catalog, and an overflow rejection teaches a learned limit.
+- Delegation is always on: `/route` (also `/routes` and `/agents`) lists, creates and edits routes for worker models; old `[delegation.agents.*]` entries still load and are imported on request, and `public_only` keeps private data off a model.
+- `/settings` edits every model's numbers on one screen; `/until-done [minutes|off]` keeps one request going; `/music <prompt>` and the `generate_image`/`generate_music` tools write into the working folder; `/help <command>` explains one command.
+- Every bash result starts with a `[HOST | OS]` line, and bash is found on `PATH` where `/bin/bash` and `/bin/sh` do not exist.
 
 ## 0.12.6 — 2026-12-03
 
@@ -227,7 +253,6 @@ Fixes from a bug hunt across the whole crate.
 - A reply that hits the output limit while the model is still thinking is no longer kept in the conversation (one such thought was 500,000 characters), and the model is told to settle the next step and act instead of to "continue".
 - A subagent, `killi -p --json` or a task from another session returns its report even when the open-task reminder made its last reply a one-line pointer to it.
 - A request cut at 4,000 characters by a compaction is saved whole beside the session, the note says where, and a later compaction no longer shortens the note to a count of its own characters.
-||||||| Stash base
 
 ## 0.9.17 — 2026-11-27
 

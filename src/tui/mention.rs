@@ -4,9 +4,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::agent::neutralize_reminder_tags;
-use crate::tools::{MAX_BYTES, is_binary};
-
-const MAX_LISTED: usize = 20_000;
+#[cfg(test)]
+use crate::tools::MAX_BYTES;
+use crate::tools::{is_binary, max_bytes};
 
 pub fn list(cwd: &Path) -> Vec<String> {
     let mut paths: Vec<String> = ignore::WalkBuilder::new(cwd)
@@ -16,7 +16,7 @@ pub fn list(cwd: &Path) -> Vec<String> {
         .build()
         .flatten()
         .filter(|e| e.depth() > 0)
-        .take(MAX_LISTED)
+        .take(crate::limits::count(crate::limits::get().mention_files))
         .map(|e| {
             let path = e
                 .path()
@@ -36,20 +36,33 @@ pub fn list(cwd: &Path) -> Vec<String> {
 }
 
 pub fn expand(cwd: &Path, text: &str) -> String {
-    match attachment(cwd, text) {
+    expand_with(cwd, text, max_bytes())
+}
+
+#[cfg(test)]
+pub(super) fn expand_upstream(cwd: &Path, text: &str) -> String {
+    expand_with(cwd, text, MAX_BYTES)
+}
+
+fn expand_with(cwd: &Path, text: &str, bytes_cap: usize) -> String {
+    match attachment_with(cwd, text, bytes_cap) {
         Some(block) => format!("{text}\n\n{block}"),
         None => text.to_string(),
     }
 }
 
 pub fn attachment(cwd: &Path, text: &str) -> Option<String> {
+    attachment_with(cwd, text, max_bytes())
+}
+
+fn attachment_with(cwd: &Path, text: &str, max_bytes: usize) -> Option<String> {
     let mut parts = Vec::new();
     let mut seen = Vec::new();
     for (name, full) in mentions(cwd, text) {
         if seen.contains(&name) || !full.is_file() {
             continue;
         }
-        let Some((bytes, total)) = read_head(&full, MAX_BYTES) else {
+        let Some((bytes, total)) = read_head(&full, max_bytes) else {
             continue;
         };
         seen.push(name.clone());
@@ -60,8 +73,8 @@ pub fn attachment(cwd: &Path, text: &str) -> Option<String> {
             continue;
         }
         let mut content = String::from_utf8_lossy(&bytes).into_owned();
-        if content.len() > MAX_BYTES {
-            let mut cut = MAX_BYTES;
+        if content.len() > max_bytes {
+            let mut cut = max_bytes;
             while !content.is_char_boundary(cut) {
                 cut -= 1;
             }
@@ -219,7 +232,7 @@ mod tests {
                 .ends_with("<file path=\"my notes.txt\">\nhi\n</file></system-reminder>")
         );
         fs::write(root.join("big.txt"), "x".repeat(MAX_BYTES + 10)).unwrap();
-        let sent = expand(&root, "@big.txt");
+        let sent = expand_upstream(&root, "@big.txt");
         assert!(sent.contains(&format!(
             "\n[cut here at {MAX_BYTES} of {} bytes; the read tool shows the rest]\n</file>",
             MAX_BYTES + 10
@@ -277,7 +290,7 @@ mod tests {
         let root = workspace("huge");
         let binary = fs::File::create(root.join("disk.img")).unwrap();
         binary.set_len(64 * 1024 * 1024).unwrap();
-        let sent = expand(&root, "flash @disk.img");
+        let sent = expand_upstream(&root, "flash @disk.img");
         assert!(
             sent.ends_with(
                 "<file path=\"disk.img\" binary=\"true\" bytes=\"67108864\"/></system-reminder>"
@@ -287,7 +300,7 @@ mod tests {
         let mut text = fs::File::create(root.join("log.txt")).unwrap();
         text.write_all(&vec![b'x'; 9_000]).unwrap();
         text.set_len(200 * 1024).unwrap();
-        let sent = expand(&root, "read @log.txt");
+        let sent = expand_upstream(&root, "read @log.txt");
         assert!(
             sent.contains(&format!(
                 "\n[cut here at {MAX_BYTES} of 204800 bytes; the read tool shows the rest]\n</file>"

@@ -6,21 +6,80 @@ impl Agent {
         add_stats(&mut self.stats, &left);
     }
 
-    pub(super) fn child(
+    pub(in crate::agent) fn child(
         &mut self,
         label: &str,
         slot: Option<Slot>,
         fork: bool,
         prompt: String,
+        kind: Option<&str>,
+        private_data: bool,
     ) -> Job {
+        self.child_inner(label, slot, fork, prompt, kind, private_data, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn child_inner(
+        &mut self,
+        label: &str,
+        slot: Option<Slot>,
+        fork: bool,
+        prompt: String,
+        kind: Option<&str>,
+        private_data: bool,
+        reserved: bool,
+    ) -> Job {
+        let name = kind.filter(|kind| !kind.is_empty()).unwrap_or("");
+        if name.is_empty() {
+            return Err(tools::Output::error(format!(
+                "Name a route: {}",
+                self.delegation.names().join(", ")
+            )));
+        }
+        if self.delegation.kind(name).is_none() {
+            return Err(tools::Output::error(
+                if self.delegation.names().is_empty() {
+                    crate::delegation::NO_ROUTES.into()
+                } else {
+                    format!(
+                        "No route `{name}`. Routes: {}.",
+                        self.delegation.names().join(", ")
+                    )
+                },
+            ));
+        }
+        let rested = crate::delegation::rested_models();
+        let clients = match self
+            .delegation
+            .candidates(name, private_data, &rested, &HashSet::new())
+        {
+            Ok(clients) => clients,
+            Err(why) => return Err(tools::Output::error(why)),
+        };
+        let Some(first) = clients.first() else {
+            return Err(tools::Output::error(crate::delegation::NO_ROUTES));
+        };
         let route = Route::default();
-        self.subagent(label, slot, fork, &route)
-            .map(|agent| Child {
-                agent,
-                sent: child_prompt(&prompt),
-                route,
-            })
-            .map_err(|e| tools::Output::error(format!("Could not start the subagent: {e:#}")))
+        let task = prompt;
+        let key = crate::llm::pacer::key_of(&first.model);
+        self.subagent_on(
+            label,
+            slot,
+            fork,
+            &route,
+            name,
+            Some(first.clone()),
+            reserved,
+        )
+        .map(|agent| Child {
+            agent,
+            sent: child_prompt(&task),
+            route,
+            candidates: clients,
+            private_data,
+            key,
+        })
+        .map_err(|e| tools::Output::error(format!("Could not start the worker: {e:#}")))
     }
 
     pub(super) fn reserved_child(
@@ -28,18 +87,13 @@ impl Agent {
         label: &str,
         slot: Option<Slot>,
         prompt: String,
+        kind: Option<&str>,
+        private_data: bool,
     ) -> Job {
-        let route = Route::default();
-        self.unreserved_subagent(label, slot, false, &route)
-            .map(|agent| Child {
-                agent,
-                sent: child_prompt(&prompt),
-                route,
-            })
-            .map_err(|e| tools::Output::error(format!("Could not start the subagent: {e:#}")))
+        self.child_inner(label, slot, false, prompt, kind, private_data, true)
     }
 
-    pub(in crate::agent) fn child_tools(&self) -> Rc<Vec<Value>> {
+    pub(in crate::agent) fn pair_tools(&self) -> Rc<Vec<Value>> {
         Rc::new(
             self.tools
                 .iter()
@@ -54,30 +108,61 @@ impl Agent {
         )
     }
 
+    pub(in crate::agent) fn child_tools(&self) -> Rc<Vec<Value>> {
+        Rc::new(
+            self.tools
+                .iter()
+                .filter(|tool| {
+                    !matches!(
+                        tool["function"]["name"].as_str(),
+                        Some(
+                            tools::route::ADVISOR
+                                | tools::route::AGENT
+                                | tools::route::AGENT_SWARM
+                                | tools::route::AGENT_MESSAGE
+                                | tools::route::EXIT_PLAN_MODE
+                        )
+                    )
+                })
+                .cloned()
+                .collect(),
+        )
+    }
+
+    #[cfg(test)]
     pub(in crate::agent) fn subagent(
         &mut self,
         label: &str,
         slot: Option<Slot>,
         fork: bool,
         route: &Route,
+        kind: Option<&str>,
     ) -> Result<Agent> {
-        if let Some(budget) = &self.budget {
-            budget.admit_subagent()?;
-        }
-        self.unreserved_subagent(label, slot, fork, route)
+        self.subagent_on(label, slot, fork, route, kind.unwrap_or(""), None, false)
     }
 
-    fn unreserved_subagent(
+    #[allow(clippy::too_many_arguments)]
+    fn subagent_on(
         &mut self,
         label: &str,
         slot: Option<Slot>,
         fork: bool,
         route: &Route,
+        kind: &str,
+        client: Option<Rc<Client>>,
+        reserved: bool,
     ) -> Result<Agent> {
+        if !reserved && let Some(budget) = &self.budget {
+            budget.admit_subagent()?;
+        }
+        let client = client.unwrap_or_else(|| self.client.clone());
+        let tools = self.child_tools();
+        let different_model = client.model.model != self.client.model.model
+            || client.model.alias != self.client.model.alias
+            || client.model.thinking != self.client.model.thinking;
         self.children += 1;
         let (mut session, used) = self.session.child(self.children)?;
         self.children = used;
-        let tools = self.child_tools();
         let history: Vec<Value> = if fork {
             self.messages[..self.current_reply].to_vec()
         } else {
@@ -89,9 +174,10 @@ impl Agent {
         } else {
             (0, 0)
         };
-        session.record(&json!({"type": "session", "id": session.id, "version": env!("CARGO_PKG_VERSION"), "model": self.client.model.alias, "context_window": self.client.model.context_window, "effort": self.client.model.thinking.label(), "tools": *tools}))?;
+        session.record(&json!({"type": "session", "id": session.id, "version": env!("CARGO_PKG_VERSION"), "model": client.model.alias, "context_window": client.model.context_window, "effort": client.model.thinking.label(), "route": kind, "tools": *tools}))?;
         session.record(&json!({"type": "compaction", "messages": *messages}))?;
         let mut agent = self.child_agent(
+            client,
             session,
             messages,
             tools,
@@ -107,10 +193,12 @@ impl Agent {
             agent.plan_announced = true;
         }
         if !fork {
-            agent.model_announced = None;
             agent.date = String::new();
             agent.instructions.take_found();
             agent.instructions.forget_told();
+        }
+        if !fork || different_model {
+            agent.model_announced = None;
         }
         Ok(agent)
     }
@@ -118,6 +206,7 @@ impl Agent {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::agent) fn child_agent(
         &self,
+        client: Rc<Client>,
         session: Session,
         messages: Rc<Vec<Value>>,
         tools: Rc<Vec<Value>>,
@@ -128,13 +217,14 @@ impl Agent {
         inherited_len: usize,
     ) -> Agent {
         let sink = route.sink(self.sink.clone(), label.to_string(), slot);
+        let ctx = Rc::new(self.ctx.detached());
+        ctx.images.set(client.model.capabilities.image_in);
         Agent {
             client: Rc::new(
-                (*self.client)
+                (*client)
                     .clone()
                     .with_surface(crate::config::Surface::Subagent),
             ),
-
             backup: self.backup.clone().map(|client| {
                 Rc::new(
                     (*client)
@@ -145,21 +235,28 @@ impl Agent {
             advisor: None,
             tools,
             messages,
-
-            ctx: Rc::new(self.ctx.detached()),
+            ctx,
+            delegation: self.delegation.clone(),
             cache_key: self.cache_key.clone(),
             session,
             stats: Stats {
                 context: inherited_context,
                 ..Stats::default()
             },
+            local_guard: None,
+            message_numbers: Vec::new(),
+            next_message_number: 1,
+            failed_summaries: 0,
+            auto_compaction_stopped: false,
+            step_output_tokens: Cell::new(0),
             controls: Controls {
                 background: self.controls.background.clone(),
                 steer: Rc::default(),
                 plan: self.controls.plan.clone(),
-                swarm: Rc::default(),
                 verbosity: Rc::default(),
                 mode: Rc::default(),
+                changed: Rc::default(),
+                end_thinking: Rc::default(),
                 skydive: Rc::default(),
                 goal: Rc::default(),
                 interactive: false,
@@ -207,9 +304,13 @@ impl Agent {
             session_started: true,
             date: self.date.clone(),
             snapshot_wait: None,
+            persistent_minutes: self.persistent_minutes,
+            clock: self.clock.clone(),
             #[cfg(target_os = "macos")]
             skydive_window: Default::default(),
             instructions: self.instructions.clone(),
+            #[cfg(test)]
+            result_cap_override: None,
             next_notes: Vec::new(),
             pending_prompt: None,
             hook_notified: RefCell::default(),

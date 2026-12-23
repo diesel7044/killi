@@ -305,9 +305,16 @@ const UNDO_WAIT: &str = "Putting the tree back… Esc cancels";
 async fn snapshot_key(app: &mut App, event: TermEvent) -> bool {
     if let TermEvent::Key(key) = &event {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let send = (key.code == KeyCode::Enter && !newline_key(key))
-            || (ctrl && key.code == KeyCode::Char('s'));
-        if send {
+        let enter = key.code == KeyCode::Enter && !newline_key(key);
+        if enter || (ctrl && key.code == KeyCode::Char('s')) {
+            let text = app.editor.text();
+            let plain = enter
+                && !text.trim().is_empty()
+                && !text.trim_start().starts_with('/')
+                && !text.trim_start().starts_with('!');
+            if plain {
+                app.send_busy();
+            }
             return false;
         }
     }

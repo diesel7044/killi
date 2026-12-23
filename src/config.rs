@@ -1,5 +1,6 @@
 mod anthropic;
 mod capability;
+mod catalog;
 mod command;
 mod custom;
 mod edit;
@@ -7,14 +8,21 @@ mod gemini;
 mod grok;
 mod guide;
 mod import;
+mod keys;
 mod kimi;
+pub(crate) mod learned;
+pub mod levels;
 mod mimo;
 mod minimax;
 mod model;
 mod models;
 mod muse;
+pub(crate) mod place;
 mod qwen;
 mod resolve;
+mod rest;
+pub(crate) mod room;
+mod served;
 mod stepfun;
 mod unisound;
 mod yaml;
@@ -26,7 +34,9 @@ use std::path::PathBuf;
 use anyhow::Result;
 use serde::Deserialize;
 
-pub use anthropic::{ABOUT as ANTHROPIC_ABOUT, add as add_anthropic, ours as anthropic_ours};
+pub use anthropic::{
+    ABOUT as ANTHROPIC_ABOUT, add_named as add_anthropic_named, ours as anthropic_ours,
+};
 pub use capability::{Capabilities, CapabilityPatch, Feature, ModelCapabilities, Support, Surface};
 pub use command::command_guide_if_first;
 pub(crate) use command::{confirm, read_line, read_secret, select};
@@ -35,27 +45,43 @@ pub use custom::{
     suggested_name as custom_suggested_name,
 };
 pub use edit::{
-    remove_models, remove_provider_key, set_advisor_model, set_backup_model, set_image, set_mode,
-    set_model_effort, set_search, set_swarm, set_swarm_parallel, set_ui_theme, set_verbosity,
+    add_provider_key, has_setting, has_setting_in, remove_models, remove_provider_key,
+    remove_provider_key_at, remove_route, set_advisor_model, set_agent_number, set_backup_model,
+    set_compaction_number, set_image, set_mode, set_model_bool, set_model_effort, set_model_level,
+    set_model_number, set_model_public_only, set_plan_mode, set_route, set_search,
+    set_swarm_parallel, set_ui_theme, set_verbosity, set_work_folder, valid_route_name,
 };
-pub use gemini::{ABOUT as GEMINI_ABOUT, add as add_gemini, ours as gemini_ours};
+pub use gemini::{ABOUT as GEMINI_ABOUT, add_named as add_gemini_named, ours as gemini_ours};
 pub use grok::{
-    ABOUT as GROK_ABOUT, BASE_URL as GROK_BASE_URL, add as add_grok, models as grok_models,
-    ours as grok_ours,
+    ABOUT as GROK_ABOUT, BASE_URL as GROK_BASE_URL, add_named as add_grok_named,
+    models as grok_models, ours as grok_ours,
 };
 pub use guide::{init, start_if_missing};
 pub use import::import_command;
-pub use kimi::{ABOUT as KIMI_ABOUT, add as add_kimi, ours as kimi_ours};
-pub use mimo::{ABOUT as MIMO_ABOUT, add as add_mimo, ours as mimo_ours};
-pub use minimax::{ABOUT as MINIMAX_ABOUT, add as add_minimax, ours as minimax_ours};
+pub(crate) use keys::{KeyFailure, KeyInfo, KeyPick, KeyRing, KeyRow, KeySource};
+pub use levels::{Level, local_ladder};
+pub use rest::RestUntil;
+pub use room::{Room, RoomSettings};
+
+#[cfg(test)]
+pub(crate) use edit::editable_keys;
+pub(crate) use edit::{EditableKey, KeyEdit, apply_key_edit};
+pub use kimi::{ABOUT as KIMI_ABOUT, add_named as add_kimi_named, ours as kimi_ours};
+pub use mimo::{ABOUT as MIMO_ABOUT, add_named as add_mimo_named, ours as mimo_ours};
+pub use minimax::{ABOUT as MINIMAX_ABOUT, add_named as add_minimax_named, ours as minimax_ours};
 pub use model::{Model, Plan, Protocol, ResolvedModel, Thinking, ThinkingConfig};
 pub(crate) use models::kept_models;
 pub use models::{Added, Additions, NewModel, add_models};
-pub use muse::{ABOUT as MUSE_ABOUT, add as add_muse, ours as muse_ours};
-pub use qwen::{ABOUT as QWEN_ABOUT, add as add_qwen, ours as qwen_ours};
-pub use stepfun::{ABOUT as STEPFUN_ABOUT, add as add_stepfun, ours as stepfun_ours};
-pub use unisound::{ABOUT as UNISOUND_ABOUT, add as add_unisound, ours as unisound_ours};
-pub use zai::{ABOUT as ZAI_ABOUT, add as add_zai, ours as zai_ours};
+pub use muse::{
+    ABOUT as MUSE_ABOUT, add as add_muse, add_named as add_muse_named, ours as muse_ours,
+};
+pub use qwen::{ABOUT as QWEN_ABOUT, add_named as add_qwen_named, ours as qwen_ours};
+pub(crate) use served::prefetch;
+pub use stepfun::{ABOUT as STEPFUN_ABOUT, add_named as add_stepfun_named, ours as stepfun_ours};
+pub use unisound::{
+    ABOUT as UNISOUND_ABOUT, add_named as add_unisound_named, ours as unisound_ours,
+};
+pub use zai::{ABOUT as ZAI_ABOUT, add_named as add_zai_named, ours as zai_ours};
 
 use edit::{KEY_FIELDS, set_default_model, with_provider_fields};
 use guide::prompt_section;
@@ -74,7 +100,7 @@ use import::{
 #[cfg(test)]
 use models::{with_additions, with_models};
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 pub struct Config {
     pub default_model: Option<String>,
 
@@ -93,7 +119,11 @@ pub struct Config {
     #[serde(default)]
     pub agent: AgentConfig,
     #[serde(default)]
+    pub work: WorkConfig,
+    #[serde(default)]
     pub skills: SkillsConfig,
+    #[serde(default)]
+    pub delegation: crate::delegation::DelegationConfig,
     #[serde(default)]
     pub hooks: crate::hooks::HooksConfig,
     #[serde(default)]
@@ -109,6 +139,63 @@ pub struct Config {
 
     #[serde(default)]
     pub models_filter: ModelsFilter,
+    #[serde(default)]
+    pub compaction: CompactionConfig,
+    #[serde(default)]
+    pub routes: BTreeMap<String, RouteEntry>,
+    #[serde(default)]
+    pub limits: crate::limits::Limits,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct WorkConfig {
+    pub folder: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct CompactionConfig {
+    pub summary_tokens: Option<u64>,
+    pub verbatim_tokens: Option<u64>,
+    pub user_tokens: Option<u64>,
+    pub after_compact_tokens: Option<u64>,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct RouteEntry {
+    #[serde(default)]
+    pub purpose: String,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub spare: Vec<String>,
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub off: bool,
+}
+
+fn one_or_many<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match OneOrMany::deserialize(deserializer)? {
+        OneOrMany::One(one) => vec![one],
+        OneOrMany::Many(many) => many,
+    })
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct NamedKey {
+    pub name: Option<String>,
+    pub key: Option<String>,
+    pub key_env: Option<String>,
+    #[serde(default)]
+    pub off: bool,
 }
 
 pub type ModelsFilter = BTreeMap<String, ProviderFilter>;
@@ -137,6 +224,19 @@ impl ProviderFilter {
                     .include
                     .iter()
                     .any(|pattern| matches(pattern, alias, id)))
+    }
+}
+
+pub(crate) fn split_key_suffix(alias: &str) -> (&str, Option<usize>) {
+    let Some((base, suffix)) = alias.rsplit_once('#') else {
+        return (alias, None);
+    };
+    if suffix.is_empty() || !suffix.bytes().all(|c| c.is_ascii_digit()) {
+        return (alias, None);
+    }
+    match suffix.parse::<usize>() {
+        Ok(number) => (base, Some(number)),
+        Err(_) => (alias, None),
     }
 }
 
@@ -206,7 +306,7 @@ impl ImageConfig {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 pub struct UiConfig {
     pub theme: Option<String>,
 
@@ -220,19 +320,19 @@ pub struct PromptConfig {
     pub system: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 pub struct McpConfig {
     #[serde(default)]
     pub eager: Vec<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 pub struct AgentConfig {
     pub compact_at: Option<u64>,
 
     #[serde(default)]
     pub plan_allow: Vec<String>,
-
+    pub plan_mode: Option<bool>,
     pub notify_after: Option<u64>,
 
     pub notify: Option<bool>,
@@ -241,17 +341,16 @@ pub struct AgentConfig {
 
     pub subagent_timeout: Option<u64>,
 
-    pub swarm: Option<bool>,
-
     pub verbosity: Option<crate::verbosity::Verbosity>,
 
     pub mode: Option<ModeLine>,
 
     pub peers: Option<bool>,
-
+    pub persistent_minutes: Option<u32>,
     pub max_steps: Option<u32>,
 
     pub max_steps_interactive: Option<u32>,
+    pub global_max_subagents: Option<usize>,
 
     pub max_turn_seconds: Option<u64>,
     pub max_turn_tokens: Option<u64>,
@@ -263,8 +362,16 @@ pub(crate) const DEFAULT_MAX_STEPS: u32 = 200;
 
 pub(crate) const DEFAULT_SWARM_PARALLEL: usize = 8;
 
-pub(crate) const DEFAULT_SUBAGENT_TIMEOUT_MINUTES: u64 = 30;
+pub(crate) fn swarm_parallel_or_default(parallel: usize) -> usize {
+    if parallel == 0 {
+        DEFAULT_SWARM_PARALLEL
+    } else {
+        parallel
+    }
+}
 
+pub(crate) const DEFAULT_SUBAGENT_TIMEOUT_MINUTES: u64 = 30;
+pub(crate) const DEFAULT_PERSISTENT_MINUTES: u32 = 60;
 pub(crate) const DEFAULT_NOTIFY_AFTER_SECONDS: u64 = 10;
 
 pub(crate) const DEFAULT_COMPACT_AT: u64 = 256_000;
@@ -280,8 +387,8 @@ impl AgentConfig {
         self.max_steps_interactive.filter(|n| *n > 0)
     }
 
-    pub fn swarm_on(&self) -> bool {
-        self.swarm.unwrap_or(true)
+    pub fn plan_mode_on(&self) -> bool {
+        self.plan_mode.unwrap_or(false)
     }
 
     pub fn peers_on(&self) -> bool {
@@ -337,19 +444,26 @@ impl<'de> Deserialize<'de> for ModeLine {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 pub struct SkillsConfig {
     #[serde(default)]
     pub dirs: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Provider {
     #[serde(rename = "type")]
     pub kind: String,
     pub base_url: Option<String>,
     pub api_key: Option<String>,
     pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub api_keys: Vec<String>,
+    #[serde(default)]
+    pub api_key_envs: Vec<String>,
+    pub key_pick: Option<KeyPick>,
+    #[serde(default)]
+    pub keys: Vec<NamedKey>,
     #[serde(default)]
     pub custom_headers: BTreeMap<String, String>,
 
@@ -362,21 +476,112 @@ pub struct Provider {
 }
 
 impl Provider {
-    fn key(&self) -> Option<String> {
-        match (&self.api_key, &self.api_key_env) {
-            (_, Some(var)) => std::env::var(var).ok(),
-            (Some(key), None) => Some(key.clone()),
-            (None, None) => None,
+    pub(crate) fn keyed_entries(&self) -> Vec<(String, KeySource)> {
+        let mut out: Vec<(String, KeySource)> = Vec::new();
+        let mut push = |key: Option<String>, source: KeySource| {
+            if let Some(key) = key
+                && !key.trim().is_empty()
+                && !out.iter().any(|(known, _)| known == &key)
+            {
+                out.push((key, source));
+            }
+        };
+        let first = match &self.api_key_env {
+            Some(var) => std::env::var(var).ok(),
+            None => self.api_key.clone(),
+        };
+        push(first, KeySource::First);
+        for (n, var) in self.api_key_envs.iter().enumerate() {
+            push(std::env::var(var).ok(), KeySource::Env(n));
         }
-        .filter(|key| !key.is_empty())
+        for (n, key) in self.api_keys.iter().enumerate() {
+            push(Some(key.clone()), KeySource::Inline(n));
+        }
+        for (n, named) in self.keys.iter().enumerate() {
+            if named.off {
+                continue;
+            }
+            let key = named.key.clone().or_else(|| {
+                named
+                    .key_env
+                    .as_deref()
+                    .and_then(|var| std::env::var(var).ok())
+            });
+            push(key, KeySource::Named(n));
+        }
+        out
+    }
+
+    pub(crate) fn key_list(&self) -> Vec<String> {
+        self.keyed_entries()
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect()
+    }
+
+    pub(crate) fn key_infos(&self) -> Vec<KeyInfo> {
+        let mut out = Vec::new();
+        let mut push = |info: KeyInfo| {
+            if !info.value.is_empty()
+                && !out.iter().any(|known: &KeyInfo| known.value == info.value)
+            {
+                out.push(info);
+            }
+        };
+        if let Some(var) = &self.api_key_env {
+            push(KeyInfo::new(
+                std::env::var(var).unwrap_or_default(),
+                None,
+                Some(var.clone()),
+                false,
+            ));
+        } else if let Some(key) = &self.api_key {
+            push(KeyInfo::new(key.clone(), None, None, false));
+        }
+        for var in &self.api_key_envs {
+            push(KeyInfo::new(
+                std::env::var(var).unwrap_or_default(),
+                None,
+                Some(var.clone()),
+                false,
+            ));
+        }
+        for key in &self.api_keys {
+            push(KeyInfo::new(key.clone(), None, None, false));
+        }
+        for named in &self.keys {
+            push(KeyInfo::from(named));
+        }
+        out
+    }
+
+    fn key(&self) -> Option<String> {
+        self.key_list().into_iter().next()
+    }
+
+    pub(crate) fn ring(&self, name: &str) -> KeyRing {
+        KeyRing::shared(name, self.key_infos(), self.key_pick.unwrap_or_default())
     }
 }
 
 fn key_reason(provider: &Provider) -> String {
-    match (&provider.api_key, &provider.api_key_env) {
-        (_, Some(var)) => format!("${var} isn't set"),
-        (Some(_), None) => "api_key is blank".to_string(),
-        (None, None) => "no api_key or api_key_env".to_string(),
+    let off: Vec<String> = provider
+        .keys
+        .iter()
+        .filter(|key| key.off)
+        .map(|key| {
+            key.name
+                .clone()
+                .or_else(|| key.key_env.clone().map(|var| format!("${var}")))
+                .unwrap_or_else(|| "an unnamed key".to_string())
+        })
+        .collect();
+    if !off.is_empty() && provider.key_list().is_empty() {
+        return format!("key {} is switched off", off.join(", "));
+    }
+    match &provider.api_key_env {
+        Some(var) if provider.key_list().is_empty() => format!("${var} isn't set"),
+        _ => "no usable api_key, api_key_env, api_key_envs or api_keys".to_string(),
     }
 }
 
@@ -385,11 +590,12 @@ fn no_key_yet(alias: &str, provider: &Provider) -> String {
 }
 
 fn no_key(alias: &str, name: &str, provider: &Provider) -> String {
+    let config_file = place::display(&killi_home().join("config.toml"));
     let advice = match provider.api_key_env {
         Some(_) => format!(
-            "export it, or set api_key under [providers.{name}] in ~/.killi/config.toml, or start with -m <provider/model>"
+            "export it, or set api_key / api_keys under [providers.{name}] in {config_file}, or start with -m <provider/model>"
         ),
-        None => format!("set api_key under [providers.{name}] in ~/.killi/config.toml"),
+        None => format!("set api_key or api_keys under [providers.{name}] in {config_file}"),
     };
     format!("{}: {advice}", no_key_yet(alias, provider))
 }
@@ -401,7 +607,7 @@ pub async fn sync_models(only: Option<&str>) -> Result<Vec<String>> {
         if only.is_some_and(|want| want != name) {
             continue;
         }
-        let Some(key) = provider.key() else {
+        let Some(key) = provider.ring(name).current() else {
             continue;
         };
         let Some(base) = provider.base_url.as_deref() else {
@@ -447,13 +653,51 @@ pub async fn sync_models(only: Option<&str>) -> Result<Vec<String>> {
 }
 
 pub fn killi_home() -> PathBuf {
-    home().join(".killi")
+    place::killi_home()
+}
+
+pub(super) fn cache_path(name: &str) -> PathBuf {
+    killi_home().join("cache").join(name)
 }
 
 pub fn home() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .or_else(system_home)
         .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+pub(crate) fn system_home() -> Option<PathBuf> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+    let mut size = 1024;
+    loop {
+        let mut buf = vec![0u8; size];
+        // SAFETY: getpwuid_r only writes into the entry and buffer passed in.
+        let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: the pointers and the buffer length match the objects above.
+        let code = unsafe {
+            libc::getpwuid_r(
+                libc::getuid(),
+                &mut entry,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut found,
+            )
+        };
+        if code == libc::ERANGE && size < (1 << 20) {
+            size *= 2;
+            continue;
+        }
+        if code != 0 || found.is_null() || entry.pw_dir.is_null() {
+            return None;
+        }
+        // SAFETY: pw_dir is a NUL-terminated string inside buf, which is still alive.
+        let dir = unsafe { CStr::from_ptr(entry.pw_dir) };
+        return Some(PathBuf::from(OsStr::from_bytes(dir.to_bytes())));
+    }
 }
 
 #[cfg(test)]

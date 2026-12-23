@@ -19,9 +19,6 @@ use super::session::Settings;
 pub struct Controls {
     pub steer: Rc<RefCell<VecDeque<Steered>>>,
     pub plan: Rc<Cell<bool>>,
-
-    pub swarm: Rc<Cell<bool>>,
-
     pub verbosity: Rc<Cell<crate::verbosity::Verbosity>>,
 
     pub mode: Rc<Cell<crate::mode::Mode>>,

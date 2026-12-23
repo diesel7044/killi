@@ -64,10 +64,15 @@ pub fn suggest(
     }
     let mut choices = arguments(name);
     if entries.iter().any(|entry| entry.name == name) {
-        choices.extend(subcommands(name).iter().map(|(value, description)| Item {
-            value: (*value).to_string(),
-            description: (*description).to_string(),
-        }));
+        let static_items: Vec<Item> = subcommands(name)
+            .iter()
+            .filter(|(value, _)| !choices.iter().any(|item| item.value == *value))
+            .map(|(value, description)| Item {
+                value: (*value).to_string(),
+                description: (*description).to_string(),
+            })
+            .collect();
+        choices.extend(static_items);
     }
     let mut items = fuzzy_filter(&choices, argument, |item| &item.value);
     if items.len() == 1 && items[0].value == argument {
@@ -94,7 +99,6 @@ fn subcommands(name: &str) -> &'static [(&'static str, &'static str)] {
             ("resume", "Resume the pair"),
             ("status", "Show pair status"),
         ],
-        "swarm" => &[("on", "Enable swarm mode"), ("off", "Disable swarm mode")],
         "goal" => &[
             ("edit", "Replace the goal text"),
             (

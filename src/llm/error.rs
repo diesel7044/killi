@@ -2,8 +2,9 @@ use std::fmt;
 
 use super::*;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ErrorKind {
+    #[default]
     Overflow,
 
     Auth,
@@ -26,12 +27,15 @@ pub enum ErrorKind {
 }
 
 #[allow(dead_code)]
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct ProviderError {
     pub status: Option<u16>,
 
-    pub kind: ErrorKind,
+    pub wait: Option<Duration>,
 
+    pub kind: ErrorKind,
+    pub needs: Option<u64>,
+    pub fits: Option<u64>,
     pub message: String,
 
     pub attempts: u32,
@@ -66,11 +70,11 @@ pub(crate) fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
     chain
 }
 
-pub(super) fn transport_failure(error: reqwest::Error) -> Failure {
+pub(super) fn transport_failure(error: reqwest::Error, transport: u32) -> Failure {
     let chain = error_chain(&error);
     let fatal = error.is_builder() || chain.to_ascii_lowercase().contains("certificate");
     Failure {
-        max_attempts: (!fatal && !error.is_timeout()).then_some(TRANSPORT_ATTEMPTS),
+        max_attempts: (!fatal && !error.is_timeout()).then_some(transport),
         ..Failure::of(
             ErrorKind::Transport,
             None,
@@ -85,6 +89,24 @@ pub(super) async fn body_excerpt(response: &mut reqwest::Response) -> String {
     while bytes.len() < EXCERPT_BYTES {
         match response.chunk().await {
             Ok(Some(chunk)) => bytes.extend_from_slice(&chunk),
+            Ok(None) | Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&bytes).trim().to_string()
+}
+
+pub(super) async fn body_text(response: &mut reqwest::Response) -> String {
+    const MAX: usize = 8 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    while bytes.len() < MAX {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let take = (MAX - bytes.len()).min(chunk.len());
+                bytes.extend_from_slice(&chunk[..take]);
+                if chunk.len() > take {
+                    break;
+                }
+            }
             Ok(None) | Err(_) => break,
         }
     }
@@ -119,7 +141,7 @@ const QUOTA_WORDS: [&str; 9] = [
     "使用上限",
 ];
 
-const OVERFLOW_WORDS: [&str; 12] = [
+const OVERFLOW_WORDS: [&str; 20] = [
     "context length",
     "context_length",
     "maximum context",
@@ -132,6 +154,14 @@ const OVERFLOW_WORDS: [&str; 12] = [
     "maximum number of tokens",
     "exceeds the context",
     "request_too_large",
+    "context_does_not_fit",
+    "context_length_exceeded",
+    "kv cache",
+    "available context size",
+    "configured limit",
+    "tokens fit",
+    "not enough free memory",
+    "input tokens",
 ];
 
 const UNKNOWN_MODEL_WORDS: [&str; 9] = [
@@ -219,8 +249,13 @@ pub(super) const QUOTA_RECHECK: Duration = Duration::from_secs(30);
 
 pub(super) fn classify(status: StatusCode, retry_after: Option<Duration>, body: &str) -> Failure {
     let lower = body.to_lowercase();
+    let named = retry_after
+        .filter(|wait| !wait.is_zero())
+        .or_else(|| body_wait(body));
     let quota = status == StatusCode::TOO_MANY_REQUESTS && spent_quota(body);
     let too_long = retry_after.is_some_and(|wait| wait > LONGEST_WAIT);
+    let fit = crate::config::learned::parse_fit(body);
+    let does_not_fit = fit.is_some() && OVERFLOW_WORDS.iter().any(|w| lower.contains(w));
     let kind = match status.as_u16() {
         429 if quota => ErrorKind::Quota,
         429 => ErrorKind::RateLimited,
@@ -230,17 +265,21 @@ pub(super) fn classify(status: StatusCode, retry_after: Option<Duration>, body: 
         400 | 413 | 422 if OVERFLOW_WORDS.iter().any(|w| lower.contains(w)) => ErrorKind::Overflow,
         400 | 415 if MEDIA_WORDS.iter().any(|w| has_word(&lower, w)) => ErrorKind::Media,
         400 | 422 if !model_specific(&lower) => ErrorKind::Invalid,
+        _ if does_not_fit => ErrorKind::Overflow,
         _ => ErrorKind::Other,
     };
     Failure {
         kind,
+        needs: fit.and_then(|f| f.needs),
+        fits: fit.and_then(|f| f.fits),
         status: Some(status.as_u16()),
-        retryable: retryable_status(status) && !too_long,
+        retryable: retryable_status(status) && !too_long && kind != ErrorKind::Overflow,
         retry_after: if quota {
             Some(retry_after.unwrap_or(QUOTA_RECHECK))
         } else {
             retry_after
         },
+        server_wait: named,
         max_attempts: quota.then_some(2),
 
         pre_stream: true,
@@ -250,6 +289,82 @@ pub(super) fn classify(status: StatusCode, retry_after: Option<Duration>, body: 
         } else {
             format!("HTTP {status}: {}", truncate(body, 2000))
         },
+    }
+}
+
+fn body_wait(body: &str) -> Option<Duration> {
+    let number = |key: &str| {
+        let quoted = format!("\"{key}\"");
+        let at = body.find(&quoted)?;
+        let rest = body[at + quoted.len()..].trim_start();
+        let rest = rest.strip_prefix(':')?.trim_start();
+        let end = rest
+            .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | 'e' | 'E')))
+            .unwrap_or(rest.len());
+        rest[..end].parse::<f64>().ok()
+    };
+    for (key, unit) in [
+        ("retry_after_ms", 1000.0),
+        ("reset_after_ms", 1000.0),
+        ("retry_after", 1.0),
+        ("reset", 1.0),
+        ("reset_after", 1.0),
+    ] {
+        if let Some(value) = number(key)
+            && let Some(wait) = wait_from(value, unit)
+        {
+            return Some(wait);
+        }
+    }
+    text_reset_wait(body)
+}
+
+fn text_reset_wait(body: &str) -> Option<Duration> {
+    let lower = body.to_ascii_lowercase();
+    let (start, len) = ["resets in ", "reset in "]
+        .iter()
+        .find_map(|word| lower.find(word).map(|at| (at, word.len())))?;
+    let rest = &lower[start + len..];
+    let mut secs: u64 = 0;
+    let mut found = false;
+    for word in rest.split(|c: char| !(c.is_ascii_digit() || c.is_ascii_alphabetic())) {
+        let digits: String = word.chars().take_while(char::is_ascii_digit).collect();
+        if digits.is_empty() {
+            break;
+        }
+        let amount: u64 = digits.parse().ok()?;
+        let unit = match &word[digits.len()..] {
+            "d" => 86_400,
+            "h" => 3_600,
+            "m" => 60,
+            "s" => 1,
+            _ => break,
+        };
+        secs = secs.saturating_add(amount.saturating_mul(unit));
+        found = true;
+    }
+    found.then(|| Duration::from_secs(secs))
+}
+
+fn wait_from(value: f64, unit: f64) -> Option<Duration> {
+    const EPOCH_SECONDS: f64 = 1e9;
+    const EPOCH_MILLIS: f64 = 1e12;
+    let at = if value >= EPOCH_MILLIS {
+        Some(value / 1000.0)
+    } else if value >= EPOCH_SECONDS && unit == 1.0 {
+        Some(value)
+    } else {
+        None
+    };
+    match at {
+        Some(at) => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_secs_f64();
+            Duration::try_from_secs_f64((at - now).max(0.0)).ok()
+        }
+        None => Duration::try_from_secs_f64(value / unit).ok(),
     }
 }
 
@@ -294,7 +409,11 @@ pub(super) fn classify_stream_status(
     let heard = status.is_none() && !recognised;
     let server_side = known(&SERVER_CODES) || status.is_some_and(|status| status >= 500);
     let rate = known(&["rate_limit"]) || status == Some(429) || (heard && said(&RATE_WORDS));
-    let (kind, retryable) = if known(&QUOTA_CODES)
+    let fit = crate::config::learned::parse_fit(message);
+    let does_not_fit = (known(&OVERFLOW_WORDS) || said(&OVERFLOW_WORDS)) && fit.is_some();
+    let (kind, retryable) = if does_not_fit {
+        (ErrorKind::Overflow, false)
+    } else if known(&QUOTA_CODES)
         || spent_quota(&code)
         || status == Some(402)
         || ((heard || rate) && spent_quota(&lower))
@@ -331,7 +450,11 @@ pub(super) fn classify_stream_status(
     } else {
         (ErrorKind::Other, code.is_empty())
     };
-    Failure::of(kind, status, retryable, message.to_string())
+    Failure {
+        needs: fit.and_then(|f| f.needs),
+        fits: fit.and_then(|f| f.fits),
+        ..Failure::of(kind, status, retryable, message.to_string())
+    }
 }
 
 pub(super) fn backoff(attempt: u32) -> Duration {
@@ -342,4 +465,108 @@ pub(super) fn backoff(attempt: u32) -> Duration {
         .subsec_nanos();
     let jitter = base * u64::from(nanos % 26) / 100;
     Duration::from_millis(base + jitter)
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn now() -> f64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64()
+    }
+
+    #[test]
+    fn a_reset_given_as_a_unix_time_is_the_time_until_then() {
+        let in_a_minute = format!("{{\"error\":{{\"reset\":{}}}}}", (now() + 60.0) as u64);
+        let wait = body_wait(&in_a_minute).unwrap();
+        assert!(
+            wait <= Duration::from_secs(61) && wait >= Duration::from_secs(55),
+            "{wait:?}"
+        );
+        let millis = format!("{{\"reset\":{}}}", ((now() + 30.0) * 1000.0) as u64);
+        let wait = body_wait(&millis).unwrap();
+        assert!(
+            wait <= Duration::from_secs(31) && wait >= Duration::from_secs(25),
+            "{wait:?}"
+        );
+        let past = "{\"reset\":1000000000}";
+        assert_eq!(body_wait(past), Some(Duration::ZERO));
+        assert_eq!(
+            body_wait("{\"retry_after\": 12}"),
+            Some(Duration::from_secs(12))
+        );
+        assert_eq!(
+            body_wait("{\"retry_after_ms\": 1500}"),
+            Some(Duration::from_millis(1500))
+        );
+    }
+
+    #[test]
+    fn a_named_reset_wait_is_read_from_the_body() {
+        let body = r#"{"error":{"type":"GoUsageLimitError","message":"usage limit reached (monthly, resets in 14d 23h)"}}"#;
+        let failure = classify(StatusCode::TOO_MANY_REQUESTS, None, body);
+        assert_eq!(failure.kind, ErrorKind::Quota);
+        assert_eq!(
+            failure.server_wait,
+            Some(Duration::from_secs(14 * 86_400 + 23 * 3_600))
+        );
+        assert_eq!(failure.retry_after, Some(QUOTA_RECHECK));
+        assert_eq!(
+            body_wait("limit reached, reset in 2h 30m"),
+            Some(Duration::from_secs(9000))
+        );
+    }
+
+    #[test]
+    fn a_body_reset_does_not_change_a_single_keys_quota_wait() {
+        let body = "{\"error\":{\"message\":\"monthly quota exceeded\",\"retry_after\":7200}}";
+        let failure = classify(StatusCode::TOO_MANY_REQUESTS, None, body);
+        assert_eq!(failure.kind, ErrorKind::Quota);
+        assert_eq!(failure.retry_after, Some(QUOTA_RECHECK));
+        assert_eq!(failure.server_wait, Some(Duration::from_secs(7200)));
+    }
+
+    #[test]
+    fn does_not_fit_is_never_a_server_retry() {
+        let body = r#"{"error":{"type":"context_does_not_fit","code":"context_length_exceeded","message":"too big","needs":180000,"fits":161792}}"#;
+        let failure = classify(StatusCode::BAD_REQUEST, None, body);
+        assert_eq!(failure.kind, ErrorKind::Overflow);
+        assert!(!failure.retryable);
+        assert_eq!(failure.needs, Some(180_000));
+        assert_eq!(failure.fits, Some(161_792));
+
+        let body = "not enough free memory for the KV cache of this request: it needs 171650 tokens, 161792 tokens fit";
+        let failure = classify(StatusCode::INTERNAL_SERVER_ERROR, None, body);
+        assert_eq!(failure.kind, ErrorKind::Overflow);
+        assert!(!failure.retryable);
+        assert_eq!(failure.needs, Some(171_650));
+        assert_eq!(failure.fits, Some(161_792));
+
+        let failure = classify(
+            StatusCode::SERVICE_UNAVAILABLE,
+            None,
+            "exceeds the available context size",
+        );
+        assert_eq!(failure.kind, ErrorKind::Overflow);
+        assert!(!failure.retryable);
+
+        let failure = classify(
+            StatusCode::BAD_REQUEST,
+            None,
+            "Input tokens (210000) exceed the configured limit of 200000",
+        );
+        assert_eq!(failure.kind, ErrorKind::Overflow);
+        assert_eq!(failure.needs, Some(210_000));
+        assert_eq!(failure.fits, Some(200_000));
+
+        let code = json!("context_length_exceeded");
+        let failure = classify_stream_status(Some(400), Some(&code), "request too big");
+        assert_eq!(failure.kind, ErrorKind::Overflow);
+        assert!(!failure.retryable);
+    }
 }

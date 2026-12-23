@@ -12,6 +12,8 @@ pub(super) const UNSTARTED: &str = "<system-reminder>This turn has made no tool 
 
 pub(super) const CUT_THINKING: &str = "<system-reminder>Your last reply hit the output token limit while you were still thinking, before any text or tool call, so nothing of it was kept. Don't think that long again: settle the next step in a few sentences, then make the tool call or give your answer.</system-reminder>";
 
+pub(super) const CUT_THINKING_CONTINUE: &str = "<system-reminder>Your last reply hit the output token limit while you were still thinking. What you thought so far is in the conversation above; continue from where it stopped, settle the next step in a few sentences, then make the tool call or give your answer.</system-reminder>";
+
 pub(super) fn thought_only(reply: &Reply) -> bool {
     reply.text.trim().is_empty() && reply.tool_calls.is_empty()
 }
@@ -351,6 +353,98 @@ impl Agent {
         })
     }
 
+    pub fn set_until_done(&mut self, arg: &str) -> Result<String> {
+        let arg = arg.trim().to_lowercase();
+        let current = self.goal();
+        let now = crate::goal::now_ms();
+        let kept = current
+            .as_ref()
+            .filter(|goal| goal.until_done)
+            .and_then(|goal| goal.deadline_ms)
+            .filter(|deadline| *deadline > now);
+        let (on, minutes) = match arg.as_str() {
+            "" => (
+                !current.as_ref().is_some_and(|goal| goal.until_done),
+                Some(self.persistent_minutes),
+            ),
+            "on" => (true, Some(self.persistent_minutes)),
+            "off" => (false, None),
+            other => match other.parse::<u32>() {
+                Ok(minutes) => (true, Some(minutes)),
+                Err(_) => bail!("Use /until-done [minutes|on|off], with minutes a whole number."),
+            },
+        };
+        let deadline = match (arg.as_str(), minutes) {
+            ("" | "on", _) => kept.or_else(|| {
+                minutes
+                    .filter(|minutes| *minutes > 0)
+                    .map(|minutes| now + u64::from(minutes) * 60_000)
+            }),
+            (_, Some(minutes)) if minutes > 0 => Some(now + u64::from(minutes) * 60_000),
+            _ => None,
+        };
+        let had_goal = current.is_some();
+        let mut goal = current.unwrap_or_default();
+        goal.until_done = on;
+        if on {
+            goal.deadline_ms = deadline;
+        }
+        let armed = goal.armed();
+        if !on && goal.text.is_empty() {
+            if had_goal {
+                self.store_goal(None, None)?;
+            }
+        } else {
+            self.store_goal(Some(goal), None)?;
+        }
+        Ok(if !on {
+            "Work until done: off.".to_string()
+        } else {
+            let mut note = if armed {
+                "Work until done: armed, the next request becomes the goal".to_string()
+            } else {
+                "Work until done: on".to_string()
+            };
+            match deadline {
+                Some(deadline) => note.push_str(&format!(
+                    " for up to {} minutes.",
+                    (deadline - now).div_ceil(60_000)
+                )),
+                None => note.push_str(" with no time limit."),
+            }
+            note
+        })
+    }
+
+    pub(super) fn arm_until_done(&mut self, request: &str) -> Result<()> {
+        let Some(goal) = self.goal() else {
+            return Ok(());
+        };
+        if !goal.until_done || !(goal.text.is_empty() || goal.from_request) {
+            return Ok(());
+        }
+        let text = crate::goal::one_line(request);
+        if text.is_empty() {
+            return Ok(());
+        }
+        let now = crate::goal::now_ms();
+        let deadline = match goal.deadline_ms {
+            Some(deadline) if deadline > now => Some(deadline),
+            Some(_) => (self.persistent_minutes > 0)
+                .then(|| now + u64::from(self.persistent_minutes) * 60_000),
+            None => None,
+        };
+        let next = crate::goal::Goal {
+            text,
+            status: crate::goal::GoalStatus::Working,
+            deadline_ms: deadline,
+            reason: None,
+            until_done: true,
+            from_request: true,
+        };
+        self.store_goal(Some(next), None)
+    }
+
     #[cfg(test)]
     pub fn clear_goal(&mut self) -> Result<()> {
         self.clear_goal_with_reason("")
@@ -361,6 +455,27 @@ impl Agent {
             bail!("No session goal to clear.");
         }
         self.store_goal(None, optional_reason(reason))
+    }
+
+    pub(super) fn block_goal(&mut self, reason: &str) -> Result<()> {
+        self.change_goal(|goal| {
+            goal.status = crate::goal::GoalStatus::Blocked;
+            goal.reason = optional_reason(reason);
+            Ok(())
+        })
+    }
+
+    pub(super) fn close_request_goal(&mut self) -> Result<()> {
+        let Some(goal) = self.goal() else {
+            return Ok(());
+        };
+        if !goal.from_request || goal.status != crate::goal::GoalStatus::Working {
+            return Ok(());
+        }
+        self.change_goal(|goal| {
+            goal.status = crate::goal::GoalStatus::Done;
+            Ok(())
+        })
     }
 
     pub fn expire_goal(&mut self) -> Result<bool> {
@@ -402,6 +517,8 @@ impl Agent {
                 "status": goal.status.as_str(),
                 "deadline_ms": goal.deadline_ms,
                 "reason": goal.reason,
+                "until_done": goal.until_done,
+                "from_request": goal.from_request,
             }),
             None => json!({"type": "goal", "reason": reason}),
         };
@@ -419,6 +536,13 @@ impl Agent {
             held.push_str("\n\n");
         }
         held.push_str(reply);
+    }
+
+    pub(super) fn can_keep_cut_thought(&self, reply: &Reply) -> bool {
+        !self.client.can_end_thinking()
+            && self.client.model.protocol == crate::config::Protocol::OpenAi
+            && reply.reasoning_key.is_some()
+            && !reply.reasoning.is_empty()
     }
 
     pub(super) fn drop_cut_thought(&mut self, reply: &Reply) -> Result<()> {
@@ -445,7 +569,10 @@ impl Agent {
             return None;
         }
         let goal = self.controls.goal.borrow().clone()?;
-        if goal.status != crate::goal::GoalStatus::Working || goal.expired(crate::goal::now_ms()) {
+        if goal.status != crate::goal::GoalStatus::Working
+            || goal.until_done
+            || goal.expired(crate::goal::now_ms())
+        {
             return None;
         }
         Some(crate::goal::check_note(&goal))

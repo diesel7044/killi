@@ -7,6 +7,7 @@ fn note_crash_log(session: &Session) {
 }
 
 impl Agent {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         client: Client,
         cwd: &Path,
@@ -15,6 +16,7 @@ impl Agent {
         settings: Settings,
         controls: Controls,
         sink: Sink,
+        delegation: Rc<Delegation>,
     ) -> Result<Self> {
         let session = Session::create(cwd)?;
 
@@ -22,7 +24,7 @@ impl Agent {
         controls.goal.borrow_mut().take();
         note_crash_log(&session);
         Self::begin(
-            client, cwd, system, tools, settings, controls, sink, session,
+            client, cwd, system, tools, settings, controls, sink, session, delegation,
         )
     }
 
@@ -36,8 +38,11 @@ impl Agent {
         controls: Controls,
         sink: Sink,
         session: Session,
+        delegation: Rc<Delegation>,
     ) -> Result<Self> {
-        let mut agent = Self::assemble(client, cwd, tools, settings, controls, sink, session);
+        let mut agent = Self::assemble(
+            client, cwd, tools, settings, controls, sink, session, delegation,
+        );
         agent.session.record(&json!({
             "type": "session",
             "id": agent.session.id,
@@ -63,6 +68,7 @@ impl Agent {
         settings: Settings,
         controls: Controls,
         sink: Sink,
+        delegation: Rc<Delegation>,
     ) -> Result<Self> {
         let crate::session::LoadReport {
             mut loaded,
@@ -75,7 +81,9 @@ impl Agent {
 
         controls.steer.borrow_mut().clear();
         note_crash_log(&session);
-        let mut agent = Self::assemble(client, cwd, tools, settings, controls, sink, session);
+        let mut agent = Self::assemble(
+            client, cwd, tools, settings, controls, sink, session, delegation,
+        );
         agent.backup = backup.map(Rc::new);
         agent.plan_announced = last_plan_state(&loaded.messages);
         agent.model_announced = last_model_state(&loaded.messages);
@@ -99,7 +107,10 @@ impl Agent {
         agent.stats.context = loaded.context;
 
         agent.compact_floor = loaded.floor;
-
+        agent.message_numbers = loaded.numbers;
+        agent.next_message_number = loaded.next_message;
+        agent.failed_summaries = loaded.failed_summaries;
+        agent.auto_compaction_stopped = loaded.failed_summaries >= 3;
         let current = crate::memory::section(&crate::memory::list());
         let stale = agent
             .messages
@@ -194,6 +205,7 @@ impl Agent {
         Ok(agent)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn assemble(
         client: Client,
         cwd: &Path,
@@ -202,19 +214,26 @@ impl Agent {
         controls: Controls,
         sink: Sink,
         session: Session,
+        delegation: Rc<Delegation>,
     ) -> Self {
         let settings_files = settings.instruction_files.clone();
+        let persistent_minutes = settings.persistent_minutes;
         let ctx = tools::Context::new(cwd.to_path_buf(), session.dir.clone());
 
         let children = session.child_logs();
         ctx.images.set(client.model.capabilities.image_in);
         *ctx.search.borrow_mut() = settings.search.clone();
-        let swarm_parallel = Cell::new(settings.swarm_parallel.max(1));
+        let swarm_parallel = Cell::new(crate::config::swarm_parallel_or_default(
+            settings.swarm_parallel,
+        ));
+        let local_guard = crate::delegation::local_guard(&client.model);
         Self {
             client: Rc::new(client),
+            local_guard,
             backup: None,
             advisor: None,
             tools: Rc::new(tools),
+            delegation,
             messages: Rc::default(),
             ctx: Rc::new(ctx),
             cache_key: session.id.clone(),
@@ -233,6 +252,11 @@ impl Agent {
             deferred_messages: Vec::new(),
             accounted_messages: 0,
             compact_floor: 0,
+            message_numbers: Vec::new(),
+            next_message_number: 1,
+            failed_summaries: 0,
+            auto_compaction_stopped: false,
+            step_output_tokens: Cell::new(0),
             swarm_used: 0,
             learned_this_turn: false,
             partial_swarm: None,
@@ -264,6 +288,8 @@ impl Agent {
             session_started: false,
             date: String::new(),
             snapshot_wait: None,
+            persistent_minutes,
+            clock: Rc::new(Instant::now),
             #[cfg(target_os = "macos")]
             skydive_window: Default::default(),
             instructions: crate::prompt::Instructions::new(
@@ -271,6 +297,8 @@ impl Agent {
                 &settings_files,
                 &crate::memory::path(),
             ),
+            #[cfg(test)]
+            result_cap_override: None,
         }
     }
 
@@ -284,7 +312,9 @@ impl Agent {
     }
 
     pub fn set_swarm_parallel(&mut self, parallel: usize) {
-        self.swarm_parallel.set(parallel.max(1));
+        let n = crate::config::swarm_parallel_or_default(parallel);
+        self.swarm_parallel.set(n);
+        crate::llm::pacer::set_parallel_cap(Some(n));
     }
 
     pub fn switch_model(&mut self, client: Client) -> Result<()> {
@@ -292,7 +322,9 @@ impl Agent {
     }
 
     pub(super) fn switch_client(&mut self, client: Client) -> Result<()> {
+        crate::limits::set_context_window(client.model.context_window);
         self.ctx.images.set(client.model.capabilities.image_in);
+        self.local_guard = crate::delegation::local_guard(&client.model);
         self.client = Rc::new(client);
         self.compact_floor = 0;
         self.share();
@@ -310,9 +342,10 @@ impl Agent {
     }
 
     pub(super) fn armed_backup(&self) -> Option<&Rc<Client>> {
-        self.backup
-            .as_ref()
-            .filter(|backup| backup.model.alias != self.client.model.alias)
+        self.backup.as_ref().filter(|backup| {
+            backup.model.alias != self.client.model.alias
+                && !self.delegation.resting(&backup.model.alias)
+        })
     }
 
     pub fn backup_alias(&self) -> Option<&str> {
@@ -337,7 +370,7 @@ impl Agent {
             .capabilities
             .validate_thinking(&self.client.model.alias, &thinking)?;
         let mut client = (*self.client).clone();
-        client.model.thinking = thinking;
+        client.model.set_thinking(thinking);
         self.client = Rc::new(client);
         self.share();
         self.record_model()
@@ -391,16 +424,22 @@ impl Agent {
     pub fn reload_system(&mut self, system: &str, settings: Settings) -> Result<()> {
         let mut messages = (*self.messages).clone();
         messages[0] = json!({"role": "system", "content": system});
-        self.session
-            .record(&json!({"type": "compaction", "messages": messages}))?;
+        self.session.record(&json!({
+            "type": "compaction",
+            "messages": messages,
+            "message_numbers": self.message_numbers,
+        }))?;
         self.messages = Rc::new(messages);
         self.instructions = crate::prompt::Instructions::new(
-            &self.ctx.cwd,
+            &self.ctx.cwd(),
             &settings.instruction_files,
             &crate::memory::path(),
         );
         *self.ctx.search.borrow_mut() = settings.search.clone();
-        self.swarm_parallel.set(settings.swarm_parallel.max(1));
+        self.swarm_parallel
+            .set(crate::config::swarm_parallel_or_default(
+                settings.swarm_parallel,
+            ));
         self.settings = Rc::new(settings);
         self.share();
         Ok(())
@@ -410,17 +449,16 @@ impl Agent {
         &self.client.model.alias
     }
 
-    pub fn model_display(&self) -> &str {
-        self.client
-            .model
-            .display_name
-            .as_deref()
-            .unwrap_or(&self.client.model.alias)
+    pub fn model_alias_with_key(&self) -> String {
+        self.client.model.alias_with_key()
     }
 
-    pub fn backup_display(&self) -> Option<&str> {
-        self.armed_backup()
-            .and_then(|c| c.model.display_name.as_deref())
+    pub fn model_display_with_key(&self) -> String {
+        self.client.model.display_with_key()
+    }
+
+    pub fn backup_display_with_key(&self) -> Option<String> {
+        self.armed_backup().map(|c| c.model.display_with_key())
     }
 
     pub(super) fn fallback_reason(error: &anyhow::Error) -> Option<&'static str> {
@@ -443,6 +481,27 @@ impl Agent {
 
     pub fn context_window(&self) -> Option<u64> {
         self.client.model.context_window
+    }
+
+    pub(super) fn note_overflow_window(&mut self, error: &anyhow::Error) {
+        let message = match error.downcast_ref::<ProviderError>() {
+            Some(provider) if provider.kind == ErrorKind::Overflow => provider.message.clone(),
+            Some(_) => return,
+            None => format!("{error:#}"),
+        };
+        let Some(window) = crate::config::learned::parse_limit(&message) else {
+            return;
+        };
+        let alias = self.client.model.alias.clone();
+        crate::config::learned::remember(&alias, window);
+        let learned = crate::config::learned::lookup(&alias).unwrap_or(window);
+        let applied = self
+            .client
+            .model
+            .context_window
+            .map_or(learned, |current| current.min(learned));
+        Rc::make_mut(&mut self.client).model.context_window = Some(applied);
+        crate::limits::set_context_window(Some(applied));
     }
 
     pub fn refresh_memory(&mut self) {

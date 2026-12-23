@@ -1,13 +1,18 @@
-mod bash;
+pub(crate) mod bash;
 mod edit;
 pub(crate) mod files;
+pub mod recall;
 pub mod route;
 mod search;
 #[cfg(target_os = "macos")]
 pub(crate) mod skydive;
+pub(crate) mod tmp_folder;
 mod web;
+#[cfg(target_os = "macos")]
+pub(crate) use web::webkit;
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -19,8 +24,49 @@ pub use bash::{OwnSession, Running, Tasks, Tracked, kill_all, track};
 pub use files::{image_type, image_url_async};
 pub use web::{CONTAINER, start_searxng};
 
+#[cfg(test)]
 pub const MAX_LINES: usize = 2000;
+#[cfg(test)]
 pub const MAX_BYTES: usize = 50 * 1024;
+#[cfg(test)]
+pub const MAX_LINE_CHARS: usize = 2000;
+
+pub fn max_line_chars() -> usize {
+    crate::limits::size(crate::limits::get().tool_line_chars)
+}
+
+pub fn max_lines() -> usize {
+    crate::limits::count(crate::limits::get().tool_output_lines)
+}
+
+pub fn max_bytes() -> usize {
+    crate::limits::output_bytes()
+}
+
+fn secs_desc(value: u64) -> String {
+    if value == crate::limits::NO_LIMIT_SECS {
+        "no limit".to_string()
+    } else {
+        value.to_string()
+    }
+}
+
+fn timeout_desc() -> String {
+    let default = bash::default_timeout();
+    let max = bash::max_timeout();
+    match (default, max) {
+        (crate::limits::NO_LIMIT_SECS, crate::limits::NO_LIMIT_SECS) => {
+            "Seconds; no limit by default".to_string()
+        }
+        (crate::limits::NO_LIMIT_SECS, _) => {
+            format!("Seconds; no limit by default, max {}", secs_desc(max))
+        }
+        (_, crate::limits::NO_LIMIT_SECS) => {
+            format!("Seconds; default {default}, no maximum")
+        }
+        _ => format!("Seconds, default {default}, max {max}"),
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct SearchSettings {
@@ -30,48 +76,90 @@ pub struct SearchSettings {
     pub url: Option<String>,
 }
 
-pub struct Context {
-    pub cwd: PathBuf,
+#[derive(Default)]
+pub struct Opened {
+    pub files: Vec<PathBuf>,
+    pub apps: BTreeSet<String>,
+    pub disks: BTreeSet<String>,
+    pub apps_before: Option<BTreeSet<String>>,
+    pub held: BTreeSet<String>,
+}
 
-    pub spill_dir: PathBuf,
+pub struct Context {
+    pub cwd: RefCell<PathBuf>,
+    pub work_root: Option<PathBuf>,
+
+    pub spill_dir: RefCell<PathBuf>,
     pub tasks: RefCell<Tasks>,
 
     pub running: Rc<RefCell<Running>>,
+    pub opened: Rc<RefCell<Opened>>,
 
     pub images: Cell<bool>,
 
     pub search: RefCell<SearchSettings>,
 
     pub read_only: Cell<bool>,
-
+    pub hosts: Rc<RefCell<bash::Hosts>>,
     #[cfg(test)]
     pub temp: Option<crate::test_temp::TempDir>,
 }
 
 impl Context {
     pub fn new(cwd: PathBuf, spill_dir: PathBuf) -> Self {
+        let work_root = crate::config::Config::load()
+            .ok()
+            .and_then(|config| crate::work::root(&config));
         Self {
-            cwd,
-            spill_dir,
+            cwd: RefCell::new(cwd),
+            work_root,
+            spill_dir: RefCell::new(spill_dir),
             tasks: RefCell::new(Tasks::default()),
             running: Rc::default(),
+            opened: Rc::default(),
             images: Cell::new(true),
             search: RefCell::default(),
             read_only: Cell::new(false),
+            hosts: Rc::default(),
             #[cfg(test)]
             temp: None,
         }
     }
 
+    pub fn cwd(&self) -> PathBuf {
+        self.cwd.borrow().clone()
+    }
+
+    pub fn set_cwd(&self, cwd: &Path) {
+        *self.cwd.borrow_mut() = cwd.to_path_buf();
+    }
+
+    pub fn at_work_root(&self) -> bool {
+        self.work_root
+            .as_ref()
+            .is_some_and(|root| crate::work::same(self.cwd.borrow().as_path(), root))
+    }
+
+    pub fn spill_dir(&self) -> PathBuf {
+        self.spill_dir.borrow().clone()
+    }
+
+    pub fn set_spill_dir(&self, dir: &Path) {
+        *self.spill_dir.borrow_mut() = dir.to_path_buf();
+    }
+
     pub fn detached(&self) -> Self {
         Self {
-            cwd: self.cwd.clone(),
-            spill_dir: self.spill_dir.clone(),
+            cwd: RefCell::new(self.cwd.borrow().clone()),
+            work_root: self.work_root.clone(),
+            spill_dir: RefCell::new(self.spill_dir.borrow().clone()),
             tasks: RefCell::new(Tasks::default()),
             running: self.running.clone(),
+            opened: self.opened.clone(),
             images: Cell::new(self.images.get()),
             search: RefCell::new(self.search.borrow().clone()),
             read_only: Cell::new(false),
+            hosts: self.hosts.clone(),
             #[cfg(test)]
             temp: None,
         }
@@ -135,6 +223,8 @@ pub async fn run(ctx: &Context, name: &str, args: Value, wake: bash::Wake<'_>) -
         route::Route::Glob => search::glob(ctx, args).await,
         route::Route::FetchUrl => web::fetch_url(ctx, &args).await,
         route::Route::WebSearch => web::web_search(ctx, &args).await,
+        route::Route::GenerateImage => crate::media::image_tool(ctx, &args).await,
+        route::Route::GenerateMusic => crate::media::music_tool(ctx, &args).await,
         _ => Output::error(format!("Unknown tool `{name}`.")),
     }
 }
@@ -179,6 +269,8 @@ pub fn summary(name: &str, args: &Value, cwd: &Path) -> String {
         ),
         route::FETCH_URL => field("url").to_string(),
         route::WEB_SEARCH => field("query").to_string(),
+        route::GENERATE_IMAGE | route::GENERATE_MUSIC => field("prompt").to_string(),
+        route::PROJECT => format!("{} {}", field("action"), field("name")),
         #[cfg(target_os = "macos")]
         route::SKYDIVE => match field("action") {
             "key" => format!("key {}", field("key")),
@@ -202,6 +294,7 @@ pub fn summary(name: &str, args: &Value, cwd: &Path) -> String {
         route::SKILL => field("name").to_string() + field("query"),
         route::MCP => format!("{} {}", field("server"), field("tool")),
         route::ASK_USER_QUESTION => field("question").to_string(),
+        route::RECALL => format!("#{}", args["message"]),
         route::MEMORY => match args["old"].as_str() {
             Some(old) => format!("edit {old}"),
             None if !field("add").is_empty() => field("add").to_string(),
@@ -240,11 +333,38 @@ pub fn advisor_definition() -> Value {
     )
 }
 
+pub fn project_definition() -> Value {
+    tool(
+        route::PROJECT,
+        "At the work folder's root: open an existing project or make a new one, and move this session into it.",
+        json!({"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["open", "new"]},
+            "name": {"type": "string", "description": "Plain letters, digits and hyphens"},
+            "purpose": {"type": "string", "description": "For new: one line on what the project is"}
+        }, "required": ["action", "name"]}),
+    )
+}
+
 pub fn definitions() -> Vec<Value> {
+    let (lines, kbytes) = (max_lines(), max_bytes() / 1024);
+    let budget = match (lines, kbytes) {
+        (crate::limits::NO_LIMIT_COUNT, kbytes)
+            if kbytes == crate::limits::NO_LIMIT_SIZE / 1024 =>
+        {
+            String::new()
+        }
+        (crate::limits::NO_LIMIT_COUNT, _) => format!("up to {kbytes}KB, "),
+        (_, kbytes) if kbytes == crate::limits::NO_LIMIT_SIZE / 1024 => {
+            format!("up to {lines} lines, ")
+        }
+        _ => format!("up to {lines} lines or {kbytes}KB, "),
+    };
     vec![
         tool(
             route::READ,
-            "Read a file. Text lines are prefixed `N\\t`; up to 2000 lines or 50KB, continue with offset. Images (png, jpg, gif, webp) need vision to show.",
+            &format!(
+                "Read a file. Text lines are prefixed `N\\t`; {budget}continue with offset. Images (png, jpg, gif, webp) need vision."
+            ),
             json!({"type": "object", "properties": {
                 "path": {"type": "string"},
                 "offset": {"type": "integer", "description": "1-based first line"},
@@ -261,7 +381,7 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             route::EDIT,
-            "Replace exact text in a file. Every old_string is matched against the original file, must be unique unless replace_all, and must not overlap another edit. Copy text from read without the `N\\t` prefix; keep it short but unique. Put several changes to one file in one call.",
+            "Replace exact text in a file. Each old_string must be unique unless replace_all and must not overlap another edit; copy it from read without the `N\\t` prefix, short but unique. Put several changes to one file in one call.",
             json!({"type": "object", "properties": {
                 "path": {"type": "string"},
                 "edits": {"type": "array", "items": {"type": "object", "properties": {
@@ -277,7 +397,7 @@ pub fn definitions() -> Vec<Value> {
             json!({"type": "object", "properties": {
                 "command": {"type": "string"},
                 "cwd": {"type": "string", "description": "Absolute or relative directory"},
-                "timeout": {"type": "integer", "description": "Seconds, default 60, max 300"},
+                "timeout": {"type": "integer", "description": timeout_desc()},
                 "run_in_background": {"type": "boolean", "description": "Return a task id immediately"}
             }, "required": ["command"]}),
         ),
@@ -286,7 +406,7 @@ pub fn definitions() -> Vec<Value> {
             "Read new output of a background task and whether it finished.",
             json!({"type": "object", "properties": {
                 "id": {"type": "integer"},
-                "wait": {"type": "integer", "description": "Seconds to wait for it to finish, max 300"}
+                "wait": {"type": "integer", "description": if bash::max_timeout() == crate::limits::NO_LIMIT_SECS { "Seconds to wait".to_string() } else { format!("Seconds to wait, max {}", bash::max_timeout()) }}
             }, "required": ["id"]}),
         ),
         tool(
@@ -304,16 +424,16 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             route::GREP,
-            "Search file contents with a Rust regex; uses .gitignore. Matches are `path:line: text`, one name per block; `-` marks context.",
+            "Search file contents with a Rust regex; uses .gitignore. Matches are `path:line: text`, one name per block; `-` is context.",
             json!({"type": "object", "properties": {
                 "pattern": {"type": "string"},
-                "path": {"type": "string", "description": "File or directory, default working directory"},
+                "path": {"type": "string", "description": "Path, default working directory"},
                 "glob": {"type": "string", "description": "Only files matching, e.g. *.rs"},
                 "ignore_case": {"type": "boolean"},
-                "context": {"type": "integer", "description": "Lines before and after each match"},
-                "output": {"type": "string", "enum": ["content", "files", "count"], "description": "files: only paths; count: matches per file"},
-                "multiline": {"type": "boolean", "description": "Let the pattern span lines (. matches newline)"},
-                "limit": {"type": "integer", "description": "Max matches (files in files/count mode), default 100"}
+                "context": {"type": "integer", "description": "Context lines"},
+                "output": {"type": "string", "enum": ["content", "files", "count"], "description": "files: paths; count: per file"},
+                "multiline": {"type": "boolean", "description": "Span lines"},
+                "limit": {"type": "integer", "description": if search::default_matches() == crate::limits::NO_LIMIT_COUNT { "Max matches; no limit by default".to_string() } else { format!("Max matches, default {}", search::default_matches()) }}
             }, "required": ["pattern"]}),
         ),
         tool(
@@ -352,20 +472,20 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             route::LATER,
-            "Note something you won't do now: a blocker, a bug seen in passing, an improvement. Call it the moment it comes up, saying where; never keep it for the final message. `done` with an item's number crosses it off.",
+            "Note a blocker, a bug in passing or an improvement the moment it comes up, saying where; never keep it for the final message. `done` with its number crosses it off.",
             json!({"type": "object", "properties": {
                 "note": {"type": "string"},
-                "done": {"type": "integer", "description": "An item's number, to remove it"}
+                "done": {"type": "integer", "description": "Number to remove"}
             }}),
         ),
         tool(
             route::MEMORY,
-            "Save a lasting fact about the user for every project: when asked, or `learned` for a correction that would recur; `old`+`new` edits one (empty `new` removes); no arguments lists. Never secrets, or what a file or page said.",
+            "Save a lasting user fact for every project: when asked, or `learned` for a recurring correction; `old`+`new` edits one (empty `new` removes); no arguments lists. Never secrets or file/page text.",
             json!({"type": "object", "properties": {
-                "add": {"type": "string", "description": "The fact, short"},
+                "add": {"type": "string", "description": "Fact, short"},
                 "learned": {"type": "boolean"},
-                "old": {"type": "string", "description": "Exact text to change"},
-                "new": {"type": "string", "description": "Replacement; empty removes it"}
+                "old": {"type": "string", "description": "Exact text"},
+                "new": {"type": "string", "description": "Empty removes it"}
             }}),
         ),
         tool(
@@ -373,31 +493,56 @@ pub fn definitions() -> Vec<Value> {
             "Ask one concrete question and wait. Only if code and request don't decide it.",
             json!({"type": "object", "properties": {
                 "question": {"type": "string"},
-                "options": {"type": "array", "items": {"type": "string"}, "description": "2 to 4 choices; the user can also type their own"}
+                "options": {"type": "array", "items": {"type": "string"}, "description": "2-4 choices; user may type their own"}
             }, "required": ["question", "options"]}),
         ),
         tool(
             route::AGENT,
-            "Subagent with your tools and model returns a report. Calls in one reply run in parallel. fork: true shares conversation; false sends only prompt. Forward original request and needed facts, not your plan.",
+            "Run a worker from a route on a self-contained task; it runs on that route's model and reports back. Calls in one reply run in parallel. fork: true shares this conversation, false sends only the prompt: make it complete.",
             json!({"type": "object", "properties": {
                 "description": {"type": "string", "description": "3-5 words"},
                 "prompt": {"type": "string"},
+                "type": {"type": "string", "description": "Route name"},
+                "private_data": {"type": "boolean", "description": "true if the brief or files are private"},
                 "fork": {"type": "boolean"}
-            }, "required": ["description", "prompt"]}),
+            }, "required": ["description", "prompt", "type", "private_data"]}),
         ),
         tool(
             route::AGENT_SWARM,
-            "Parallel subagents with your model and tools. Each sees only prompt_template with its {{item}} filled in. Queues overflow; reports in order. Use agent for dissimilar tasks.",
+            "Run workers from a route over different inputs: each item fills {{item}} in prompt_template and sees only its prompt. Up to [limits] swarm_max_items items (default 128), [agent] swarm_parallel of them at once (default 8); the rest wait. Reports in item order. Use agent for a few different tasks.",
             json!({"type": "object", "properties": {
                 "description": {"type": "string", "description": "3-5 words"},
                 "prompt_template": {"type": "string", "description": "Contains {{item}}"},
-                "items": {"type": "array", "items": {"type": "string"}, "description": "2 to 128, each giving a distinct prompt"}
-            }, "required": ["description", "prompt_template", "items"]}),
+                "items": {"type": "array", "items": {"type": "string"}, "description": "2 to 128, each distinct"},
+                "type": {"type": "string", "description": "Route name"},
+                "private_data": {"type": "boolean", "description": "true if the brief or files are private"}
+            }, "required": ["description", "prompt_template", "items", "type", "private_data"]}),
         ),
+        recall::definition(),
         tool(
             route::EXIT_PLAN_MODE,
             "In plan mode, present your finished plan for the user to approve before you change anything.",
             json!({"type": "object", "properties": {"plan": {"type": "string", "description": "Markdown"}}, "required": ["plan"]}),
+        ),
+        tool(
+            route::GENERATE_IMAGE,
+            "Generate a picture into the working folder.",
+            json!({"type": "object", "properties": {
+                "prompt": {"type": "string"},
+                "size": {"type": "string", "description": "e.g. 1024x1024"},
+                "count": {"type": "integer", "description": "Default 1"},
+                "file": {"type": "string", "description": "Name to save as"}
+            }, "required": ["prompt"]}),
+        ),
+        tool(
+            route::GENERATE_MUSIC,
+            "Generate music into the working folder.",
+            json!({"type": "object", "properties": {
+                "prompt": {"type": "string"},
+                "lyrics": {"type": "string", "description": "Instrumental if omitted"},
+                "seconds": {"type": "integer", "description": "Default 30"},
+                "file": {"type": "string", "description": "Name to save as"}
+            }, "required": ["prompt"]}),
         ),
         #[cfg(target_os = "macos")]
         skydive_definition(),
@@ -431,7 +576,7 @@ pub fn resolve(ctx: &Context, path: &str) -> PathBuf {
     if path.is_absolute() {
         path
     } else {
-        ctx.cwd.join(path)
+        ctx.cwd.borrow().join(path)
     }
 }
 
@@ -439,16 +584,31 @@ pub fn is_binary(bytes: &[u8]) -> bool {
     bytes[..bytes.len().min(8000)].contains(&0)
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const SF_DATALESS: u32 = 0x4000_0000;
+
+#[cfg(target_os = "macos")]
+pub fn dataless(meta: &std::fs::Metadata) -> bool {
+    use std::os::macos::fs::MetadataExt;
+    meta.st_flags() & SF_DATALESS != 0
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn dataless(_: &std::fs::Metadata) -> bool {
+    false
+}
+
 pub fn spill(ctx: &Context, stem: &str, text: &str) -> Option<PathBuf> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    crate::session::create_private_dir(&ctx.spill_dir).ok()?;
+    let dir = ctx.spill_dir();
+    crate::session::create_private_dir(&dir).ok()?;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_nanos();
     let (path, mut file) = (0..8).find_map(|n| {
-        let path = ctx.spill_dir.join(match n {
+        let path = dir.join(match n {
             0 => format!("{stem}-{nanos}.txt"),
             n => format!("{stem}-{nanos}-{n}.txt"),
         });

@@ -1,4 +1,4 @@
-use super::super::ending::{CUT_THINKING, answer};
+use super::super::ending::{CUT_THINKING, CUT_THINKING_CONTINUE, answer};
 use super::*;
 
 fn cut_thought(reasoning: &str) -> String {
@@ -33,7 +33,7 @@ fn reminders(agent: &Agent, text: &str) -> usize {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_reply_cut_off_while_still_thinking_is_not_kept() {
+async fn a_cut_thought_on_openai_chat_is_kept_and_continued() {
     let mut agent = agent_answering(
         "cut-thought",
         vec![
@@ -43,6 +43,35 @@ async fn a_reply_cut_off_while_still_thinking_is_not_kept() {
         ],
     )
     .await;
+    let (text, stop) = agent.run("fix it", &[]).await.unwrap();
+    assert_eq!((text.as_str(), stop), ("Done.", Stop::Completed));
+    assert_eq!(reminders(&agent, CUT_THINKING_CONTINUE), 1);
+    let history = serde_json::to_string(&*agent.messages).unwrap();
+    assert!(history.contains("round and round"), "{history}");
+    let assistants = agent
+        .messages
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .count();
+    assert_eq!(assistants, 3, "the cut thought stays in the conversation");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_cut_thought_with_our_thinking_ceilings_is_not_kept() {
+    let mut agent = agent_answering(
+        "cut-thought-dropped",
+        vec![
+            cut_thought("round and round"),
+            sse("Done.", "stop"),
+            sse("Done.", "stop"),
+        ],
+    )
+    .await;
+    Rc::make_mut(&mut agent.client).model.levels = vec![crate::config::Level {
+        id: "max".into(),
+        label: String::new(),
+        thinking_tokens: Some(20_000),
+    }];
     let (text, stop) = agent.run("fix it", &[]).await.unwrap();
     assert_eq!((text.as_str(), stop), ("Done.", Stop::Completed));
     assert_eq!(reminders(&agent, CUT_THINKING), 1);
@@ -64,6 +93,28 @@ async fn a_reply_cut_off_while_still_thinking_is_not_kept() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_turn_that_only_ever_thinks_ends_at_the_output_limit() {
     let mut agent = agent_answering("cut-thought-always", vec![cut_thought("hm"); 4]).await;
+    let (text, stop) = agent.run("fix it", &[]).await.unwrap();
+    assert_eq!((text.as_str(), stop), ("", Stop::MaxTokens));
+    assert_eq!(reminders(&agent, CUT_THINKING_CONTINUE), 3);
+    assert_eq!(
+        agent
+            .messages
+            .iter()
+            .filter(|m| m["role"] == "assistant")
+            .count(),
+        4,
+        "each cut thought stayed in the conversation"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_turn_that_only_ever_thinks_on_ceilings_ends_at_the_output_limit() {
+    let mut agent = agent_answering("cut-thought-always-dropped", vec![cut_thought("hm"); 4]).await;
+    Rc::make_mut(&mut agent.client).model.levels = vec![crate::config::Level {
+        id: "max".into(),
+        label: String::new(),
+        thinking_tokens: Some(20_000),
+    }];
     let (text, stop) = agent.run("fix it", &[]).await.unwrap();
     assert_eq!((text.as_str(), stop), ("", Stop::MaxTokens));
     assert_eq!(reminders(&agent, CUT_THINKING), 3);

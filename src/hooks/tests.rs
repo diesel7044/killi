@@ -122,6 +122,7 @@ async fn hook_output_is_capped_and_cut_for_the_model() {
         tmp.path(),
         "",
         Duration::from_secs(20),
+        OUTPUT_CAP,
     )
     .await
     .expect("a chatty hook still finishes");
@@ -131,7 +132,7 @@ async fn hook_output_is_capped_and_cut_for_the_model() {
         "[[hooks.UserPromptSubmit]]\ncommand = \"{flood}\"\n"
     ));
     let prompt = hooks
-        .run("UserPromptSubmit", None, tmp.path(), "s", json!({}))
+        .run_upstream("UserPromptSubmit", None, tmp.path(), "s", json!({}))
         .await;
     let context = &prompt.context[0];
     assert!(

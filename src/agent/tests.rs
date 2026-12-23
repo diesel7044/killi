@@ -4,6 +4,7 @@ mod background;
 mod compaction;
 mod crew;
 mod ending;
+mod memory_fit;
 mod session;
 #[cfg(target_os = "macos")]
 mod skydive;
@@ -28,21 +29,30 @@ pub(super) fn test_client_at(alias: &str, base_url: &str) -> Client {
         alias: alias.into(),
         model: "test".into(),
         display_name: None,
+        key_number: None,
         protocol: crate::config::Protocol::OpenAi,
         base_url: base_url.into(),
         api_key: "test-key".into(),
+        provider: String::new(),
+        keys: None,
         headers: Default::default(),
         tool_names: Default::default(),
         session_header: None,
         ca_file: None,
         max_output: None,
         context_window: None,
+        levels: Vec::new(),
+        thinking_tokens: None,
+        reply_tokens: None,
+        slots: None,
+        public_only: false,
+        room: None,
         capabilities: crate::config::Capabilities::default(),
         thinking: Thinking::Off,
         cache_control: false,
         plan: None,
     };
-    Client::new(model).unwrap()
+    Client::upstream(model).unwrap()
 }
 
 pub(super) async fn stub_replies(replies: Vec<String>) -> String {
@@ -168,6 +178,67 @@ pub(super) fn sse(text: &str, finish_reason: &str) -> String {
     )
 }
 
+pub(super) fn allow_delegation(agent: &mut Agent) {
+    use crate::config::{Model, Provider, RouteEntry};
+
+    let mut config = crate::config::Config::default();
+    config.providers.insert(
+        "test".into(),
+        Provider {
+            kind: "openai".into(),
+            base_url: Some(agent.client.model.base_url.clone()),
+            api_key: Some(agent.client.model.api_key.clone()),
+            api_key_env: None,
+            api_keys: Vec::new(),
+            api_key_envs: Vec::new(),
+            key_pick: None,
+            keys: Vec::new(),
+            custom_headers: Default::default(),
+            tool_names: Default::default(),
+            session_header: None,
+            ca_file: None,
+        },
+    );
+    config.models.insert(
+        "sub-worker".into(),
+        Model {
+            provider: "test".into(),
+            model: format!("{}-sub", agent.client.model.model),
+            max_context_size: None,
+            max_output_size: None,
+            capabilities: crate::config::ModelCapabilities::default(),
+            catalog_capabilities: crate::config::ModelCapabilities::default(),
+            protocol: None,
+            base_url: None,
+            cache_control: false,
+            default_effort: None,
+            support_efforts: Vec::new(),
+            display_name: None,
+            reply_tokens: None,
+            slots: None,
+            public_only: false,
+            rest_until: None,
+            compact_at: None,
+            summary_tokens: None,
+            verbatim_tokens: None,
+            after_compact_tokens: None,
+        },
+    );
+    for name in ["general", "search", "code", "private", "long"] {
+        config.routes.insert(
+            name.into(),
+            RouteEntry {
+                purpose: name.into(),
+                models: vec!["sub-worker".into()],
+                spare: Vec::new(),
+                effort: None,
+                off: false,
+            },
+        );
+    }
+    agent.delegation = Rc::new(Delegation::for_session(config));
+}
+
 pub(super) fn idle_agent(name: &str, controls: Controls, sink: Sink) -> Agent {
     let tmp = crate::test_temp::TempDir::new(&format!("killi-{name}"));
     let log = tmp.join("session.jsonl");
@@ -180,7 +251,9 @@ pub(super) fn idle_agent(name: &str, controls: Controls, sink: Sink) -> Agent {
         controls,
         sink,
         Session::open(&log).unwrap(),
+        Rc::default(),
     );
+    agent.persistent_minutes = crate::config::DEFAULT_PERSISTENT_MINUTES;
     agent.instructions = crate::prompt::Instructions::new(tmp.path(), &[], &tmp.join("memory.md"));
     Rc::get_mut(&mut agent.ctx)
         .expect("a fresh agent owns its context")

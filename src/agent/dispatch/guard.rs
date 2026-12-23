@@ -58,12 +58,12 @@ impl Agent {
             .as_str()
             .filter(|cwd| !cwd.is_empty())
             .map(|cwd| tools::resolve(&self.ctx, cwd))
-            .unwrap_or_else(|| self.ctx.cwd.clone());
+            .unwrap_or_else(|| self.ctx.cwd());
         let dir = super::super::peer_guard::command_dir(command)
             .map(|target| resolve_target(&target, &base))
             .unwrap_or(base);
         let tree = live::work_tree(&dir);
-        if tree == live::work_tree(&self.ctx.cwd)
+        if tree == live::work_tree(&self.ctx.cwd())
             && let Some(other) = self.sibling_at_work()
         {
             return Some(tools::Output::error(format!(

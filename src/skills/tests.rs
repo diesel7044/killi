@@ -239,7 +239,9 @@ fn update_config_is_built_in_and_a_folder_skill_of_that_name_wins() {
         "{}",
         loaded.text
     );
-    assert!(loaded.text.contains("~/.killi/config.toml"));
+    let config_file =
+        crate::config::place::display(&crate::config::killi_home().join("config.toml"));
+    assert!(loaded.text.contains(&config_file), "{}", loaded.text);
     assert!(
         skills
             .invocation("update-config", "where is my config?")
@@ -330,7 +332,12 @@ fn keys_read_by(source: &str) -> Vec<String> {
                 .and_then(|r| r.split('"').next())
                 .map(String::from)
                 .or(rename);
-        } else if let Some((field, _)) = line.strip_prefix("pub ").unwrap_or(line).split_once(':') {
+        } else if let Some((field, ty)) = line.strip_prefix("pub ").unwrap_or(line).split_once(':')
+        {
+            if ty.contains("IgnoredAny") || field.trim() == "always_delegate" {
+                rename = None;
+                continue;
+            }
             let field = field.trim();
             if field.chars().all(|c| c.is_alphanumeric() || c == '_') && !std::mem::take(&mut skip)
             {

@@ -3,9 +3,13 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-pub const TASK_TIMEOUT: u64 = 600;
+pub fn task_timeout() -> u64 {
+    crate::limits::secs_value(crate::limits::get().peer_task_timeout).min(max_task_timeout())
+}
 
-pub const MAX_TASK_TIMEOUT: u64 = 24 * 60 * 60;
+pub fn max_task_timeout() -> u64 {
+    crate::limits::secs_value(crate::limits::get().peer_task_max_timeout)
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

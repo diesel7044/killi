@@ -20,7 +20,8 @@ pub struct BgRecord {
 
 pub struct Loaded {
     pub messages: Vec<Value>,
-
+    pub numbers: Vec<u64>,
+    pub next_message: u64,
     pub tools: HashMap<String, ToolEnd>,
 
     pub swarms: HashMap<String, SwarmProgress>,
@@ -42,7 +43,7 @@ pub struct Loaded {
     pub recap: Option<String>,
 
     pub background: std::collections::BTreeMap<u32, BgRecord>,
-
+    pub failed_summaries: u32,
     pub last_task: u32,
 }
 
@@ -71,6 +72,8 @@ pub(super) fn load_bytes(path: &Path, bytes: &[u8]) -> Result<LoadReport> {
     let mut skipped = 0;
     let mut loaded = Loaded {
         messages: Vec::new(),
+        numbers: Vec::new(),
+        next_message: 1,
         tools: HashMap::new(),
         swarms: HashMap::new(),
         agents: HashMap::new(),
@@ -82,6 +85,7 @@ pub(super) fn load_bytes(path: &Path, bytes: &[u8]) -> Result<LoadReport> {
         todos: None,
         recap: None,
         background: Default::default(),
+        failed_summaries: 0,
         last_task: 0,
     };
     for chunk in bytes.split(|b| *b == b'\n') {
@@ -127,7 +131,10 @@ pub(super) fn load_bytes(path: &Path, bytes: &[u8]) -> Result<LoadReport> {
                 {
                     loaded.last_task = loaded.last_task.max(named_task(text));
                 }
+                let number = entry["n"].as_u64().unwrap_or(loaded.next_message);
+                loaded.next_message = loaded.next_message.max(number.saturating_add(1));
                 loaded.messages.push(entry["message"].clone());
+                loaded.numbers.push(number);
             }
             Some("usage") => loaded.context = entry["prompt"].as_u64().unwrap_or(0),
             Some("bg_start") => {
@@ -201,7 +208,23 @@ pub(super) fn load_bytes(path: &Path, bytes: &[u8]) -> Result<LoadReport> {
                 }
             }
             Some("compaction") => {
+                if entry["cause"]["failed"].is_string() {
+                    loaded.failed_summaries += 1;
+                } else {
+                    loaded.failed_summaries = 0;
+                }
                 loaded.messages = entry["messages"].as_array().cloned().unwrap_or_default();
+                let recorded = entry["message_numbers"].as_array();
+                loaded.numbers = (0..loaded.messages.len())
+                    .map(|i| {
+                        let number = recorded
+                            .and_then(|array| array.get(i))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(loaded.next_message);
+                        loaded.next_message = loaded.next_message.max(number.saturating_add(1));
+                        number
+                    })
+                    .collect();
                 let calls: HashSet<&str> = loaded
                     .messages
                     .iter()

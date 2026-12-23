@@ -15,17 +15,21 @@ mod list;
 mod load;
 mod open;
 mod prune;
+mod recall;
 mod replay;
 
 pub use choice::{last_choice, save_choice};
-pub use list::{Listed, list, list_all};
+pub use list::{Listed, list_all, list_merged};
 pub use load::{BgRecord, Choice, LoadReport, Loaded, load_reported};
-pub use open::{cut_off_latest, named};
+pub use open::{cut_off_latest_of, named_in};
 pub use prune::prune;
-pub use replay::{COMPACTED_MARK, Replayed, replay, user_prompts};
+#[cfg(test)]
+pub use recall::messages as numbered_messages;
+pub use recall::recall;
+pub(crate) use replay::text_prompts;
+pub use replay::{COMPACTED_MARK, KEPT_MARK, Replayed, replay, tool_ends, user_prompts};
 
 use list::{list_all_in, scan_prompts};
-use replay::text_prompts;
 
 #[cfg(test)]
 use choice::{read_choice, write_choice};

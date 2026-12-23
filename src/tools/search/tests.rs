@@ -87,14 +87,34 @@ fn streaming_grep_keeps_every_match_and_overlapping_context() {
     let regex = Regex::new("needle").unwrap();
     let mut out = String::new();
     let mut matches = 0;
-    stream_content(&mut reader, &regex, 0, 10, "x.txt", &mut out, &mut matches).unwrap();
+    stream_content(
+        &mut reader,
+        &regex,
+        0,
+        10,
+        "x.txt",
+        &mut out,
+        &mut matches,
+        crate::tools::MAX_BYTES,
+    )
+    .unwrap();
     assert_eq!(matches, 2);
     assert_eq!(out, "x.txt:2: needle one\nx.txt:3: needle two\n");
 
     let mut reader = std::io::Cursor::new(contents.as_slice());
     let mut out = String::new();
     let mut matches = 0;
-    stream_content(&mut reader, &regex, 2, 10, "x.txt", &mut out, &mut matches).unwrap();
+    stream_content(
+        &mut reader,
+        &regex,
+        2,
+        10,
+        "x.txt",
+        &mut out,
+        &mut matches,
+        crate::tools::MAX_BYTES,
+    )
+    .unwrap();
     assert_eq!(
         out,
         "x.txt-1- before\n:2: needle one\n:3: needle two\n-4- after\n-5- after two\n"
@@ -180,7 +200,7 @@ fn grep_names_files_it_skipped_for_size() {
     let mut file = File::create(&big).unwrap();
     file.write_all(b"needle\n").unwrap();
     file.set_len(MAX_FILE_SIZE + 1).unwrap();
-    let out = grep_blocking(&dir, &dir, &json!({"pattern": "needle"}));
+    let out = grep_upstream(&dir, &dir, &json!({"pattern": "needle"}));
     assert!(out.is_error, "{}", out.text);
     assert!(out.text.contains("No matches found."), "{}", out.text);
     assert!(
@@ -189,7 +209,7 @@ fn grep_names_files_it_skipped_for_size() {
         "{}",
         out.text
     );
-    let out = grep_blocking(&dir, &dir, &json!({"pattern": "alpha"}));
+    let out = grep_upstream(&dir, &dir, &json!({"pattern": "alpha"}));
     assert!(!out.is_error, "{}", out.text);
     assert!(
         out.text.contains("notes.txt:1: alpha notes"),
@@ -228,7 +248,7 @@ fn glob_stops_at_the_byte_limit_with_the_byte_wording() {
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(sub.join(format!("{segment}.txt")), "x").unwrap();
     }
-    let out = glob_blocking(&dir, &dir, &json!({"pattern": "**/*.txt"}));
+    let out = glob_upstream(&dir, &dir, &json!({"pattern": "**/*.txt"}));
     assert!(
         out.text.len() <= crate::tools::MAX_BYTES + 160,
         "{}",
@@ -252,7 +272,7 @@ fn glob_keeps_the_results_cap_wording_for_max_files() {
     for n in 0..1100 {
         std::fs::write(dir.join(format!("f{n:04}.txt")), "").unwrap();
     }
-    let out = glob_blocking(&dir, &dir, &json!({"pattern": "*.txt"}));
+    let out = glob_upstream(&dir, &dir, &json!({"pattern": "*.txt"}));
     assert!(
         out.text
             .contains("[1000 results limit reached; narrow the pattern or path.]"),
@@ -283,6 +303,7 @@ fn a_block_of_joined_matches_past_the_budget_still_prints_what_fits() {
         "x.txt",
         &mut out,
         &mut matches,
+        crate::tools::MAX_BYTES,
     )
     .unwrap();
     assert!(matches!(result.stop, Some(Stop::Bytes)));
@@ -293,4 +314,29 @@ fn a_block_of_joined_matches_past_the_budget_still_prints_what_fits() {
     );
     assert!(out.len() > crate::tools::MAX_BYTES / 2 && out.len() <= crate::tools::MAX_BYTES);
     assert!(out.ends_with('\n'));
+}
+
+#[test]
+fn a_search_at_the_work_folder_root_points_to_projects_instead() {
+    let dir = crate::test_temp::TempDir::new("killi-search-root");
+    let _home = crate::test_temp::Home::set(dir.path());
+    let work = dir.join("Documents");
+    std::fs::create_dir_all(&work).unwrap();
+    let killi = crate::config::killi_home();
+    std::fs::create_dir_all(&killi).unwrap();
+    std::fs::write(
+        killi.join("config.toml"),
+        format!("[work]\nfolder = \"{}\"\n", work.display()),
+    )
+    .unwrap();
+    let ctx = Context::new(work.clone(), dir.join("spill"));
+    assert!(searches_whole_root(&ctx, &json!({"pattern": "x"})));
+    assert!(searches_whole_root(
+        &ctx,
+        &json!({"pattern": "x", "path": "."})
+    ));
+    assert!(!searches_whole_root(
+        &ctx,
+        &json!({"pattern": "x", "path": "app"})
+    ));
 }

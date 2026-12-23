@@ -85,3 +85,76 @@ pub(crate) fn await_unlocked(path: &Path) {
     }
     panic!("the lock on {} outlived its session", path.display());
 }
+
+// Runs before main, so before the first test: whatever starts the test binary, its home is a
+// scratch folder and never the user's own.
+#[used]
+#[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
+#[cfg_attr(not(target_os = "macos"), unsafe(link_section = ".init_array"))]
+static OWN_HOME: extern "C" fn() = own_home;
+
+extern "C" fn own_home() {
+    let dir = own_home_path();
+    std::fs::create_dir_all(&dir).expect("a home folder for the test run");
+    private(&dir);
+    std::fs::create_dir_all(dir.join(".killi")).expect("a home folder for the test run");
+    private(&dir.join(".killi"));
+    // SAFETY: nothing else runs yet, there is only one thread.
+    unsafe {
+        std::env::set_var("HOME", &dir);
+        std::env::remove_var("KILLI_HOME");
+        std::env::remove_var("XDG_CONFIG_HOME");
+        libc::atexit(drop_own_home);
+    }
+}
+
+fn private(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+extern "C" fn drop_own_home() {
+    let _ = std::fs::remove_dir_all(own_home_path());
+}
+
+fn own_home_path() -> PathBuf {
+    std::env::temp_dir().join(format!("killi-test-home-{}", std::process::id()))
+}
+
+// A test that reaches the user's own killi folder stops before it reads or writes anything.
+pub(crate) fn refuse_real_folder(dir: &Path) {
+    let Some(home) = crate::config::system_home() else {
+        return;
+    };
+    for name in [
+        ".killi",
+        ".killi-public-home",
+        ".config/killi",
+        "Library/Application Support/killi",
+    ] {
+        assert!(
+            !dir.starts_with(home.join(name)),
+            "a test reached the real killi folder {}",
+            dir.display()
+        );
+    }
+}
+
+#[test]
+fn a_test_run_has_a_home_of_its_own() {
+    let real = crate::config::system_home().expect("the user has a home");
+    assert_ne!(crate::config::home(), real);
+    assert!(!crate::config::killi_home().starts_with(real.join(".killi")));
+    assert!(own_home_path().join(".killi").is_dir());
+}
+
+#[test]
+#[should_panic(expected = "a test reached the real killi folder")]
+fn the_real_folder_stops_a_test() {
+    refuse_real_folder(&crate::config::system_home().unwrap().join(".killi"));
+}

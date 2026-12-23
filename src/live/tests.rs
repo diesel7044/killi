@@ -513,3 +513,31 @@ fn a_session_still_at_its_first_prompt_is_no_peer() {
     });
     assert_eq!(here.others().len(), 1, "a finished turn still worked here");
 }
+
+#[test]
+fn live_key_counts_count_only_fingerprints_over_all_windows() {
+    let dir = crate::test_temp::TempDir::new("killi-key-counts");
+    let path = dir.path();
+    let mut alive = Vec::new();
+    for (pid, provider, key) in [
+        (101, "p", "aa11"),
+        (102, "p", "aa11"),
+        (103, "p", "bb22"),
+        (104, "q", "aa11"),
+        (105, "p", ""),
+    ] {
+        let mut entry = Entry {
+            pid,
+            provider: (!provider.is_empty()).then(|| provider.to_string()),
+            key: (!key.is_empty()).then(|| key.to_string()),
+            ..Entry::default()
+        };
+        entry.started = pid as u64;
+        alive.push(Registration::open_in(path, entry).unwrap());
+    }
+    let counts = crate::live::key_counts_in(path);
+    assert_eq!(counts.get(&("p".into(), "aa11".into())), Some(&2));
+    assert_eq!(counts.get(&("p".into(), "bb22".into())), Some(&1));
+    assert_eq!(counts.get(&("q".into(), "aa11".into())), Some(&1));
+    assert_eq!(counts.len(), 3);
+}

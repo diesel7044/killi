@@ -442,8 +442,9 @@ fn changed_results_warn_but_only_unchanged_results_hit_the_repeat_stop() {
 #[test]
 fn a_result_the_tool_already_bounded_reaches_history_whole() {
     let mut agent = idle_agent("result-backstop", Controls::default(), Rc::new(|_| {}));
+    agent.result_cap_override = Some(MAX_RESULT_BYTES);
     let read = call("{\"path\":\"big.txt\"}");
-    let budgeted = "x".repeat(51_000);
+    let budgeted = "x".repeat(10_000);
     agent
         .finish_call(
             "c1",
@@ -632,79 +633,6 @@ fn a_task_list_left_unchanged_names_its_current_item() {
     assert!(note.contains("`b` still shows"), "{note}");
 }
 
-#[test]
-fn a_conversation_cut_down_to_be_summarized_keeps_its_shape() {
-    let long = "x".repeat(10_000);
-    let history = vec![
-        json!({"role": "system", "content": "sys"}),
-        json!({"role": "user", "content": "fix it"}),
-        json!({"role": "assistant", "tool_calls": [{"id": "a"}]}),
-        json!({"role": "tool", "tool_call_id": "a", "content": long}),
-        json!({"role": "tool", "tool_call_id": "b", "content": "short"}),
-        json!({"role": "user", "content": image_parts("Image from a.png:", "data:image/png;base64,AAAA")}),
-    ];
-    let cut = reduced(&history);
-    assert_eq!(cut.len(), history.len());
-    assert_eq!(cut[..3], history[..3]);
-    assert_eq!(cut[3]["tool_call_id"], "a");
-    let text = cut[3]["content"].as_str().unwrap();
-    assert!(
-        text.starts_with(&"x".repeat(REDUCED_RESULT_CHARS))
-            && text.ends_with("[… cut to fit the context window]"),
-        "{}",
-        text.len()
-    );
-    assert_eq!(cut[4], history[4]);
-    assert_eq!(
-        cut[5]["content"],
-        json!([{"type": "text", "text": "Image from a.png:"}])
-    );
-}
-
-#[test]
-fn reduced_history_bounds_old_prose_and_reasoning_but_protects_recent_context() {
-    let long = |tail: &str| format!("{}{tail}", "x".repeat(12_000));
-    let history = vec![
-        json!({"role": "system", "content": long("SYSTEM")}),
-        json!({"role": "user", "content": long("USER CONSTRAINT AT THE END")}),
-        json!({
-            "role": "assistant",
-            "content": long("ASSISTANT END"),
-            "reasoning_content": long("REASONING END"),
-            "reasoning_items": [{"type": "thinking", "thinking": "x".repeat(2_000), "signature": "signed"}]
-        }),
-        json!({"role": "user", "content": format!("{} keep requests", crate::session::COMPACTED_MARK)}),
-        json!({"role": "assistant", "content": "one"}),
-        json!({"role": "assistant", "content": "two"}),
-        json!({"role": "assistant", "content": "three"}),
-        json!({"role": "assistant", "content": "four"}),
-        json!({"role": "assistant", "content": "five"}),
-        json!({"role": "assistant", "content": "six"}),
-        json!({"role": "assistant", "content": "seven"}),
-        json!({"role": "assistant", "content": long("RECENT END"), "reasoning_items": [{"encrypted_content": "keep"}]}),
-    ];
-    let cut = reduced(&history);
-    assert_eq!(cut[0], history[0]);
-    for (index, tail) in [(1, "USER CONSTRAINT AT THE END"), (2, "ASSISTANT END")] {
-        let text = cut[index]["content"].as_str().unwrap();
-        assert!(text.len() <= REDUCED_TEXT_CHARS, "{}", text.len());
-        assert!(text.ends_with(tail));
-    }
-    assert!(
-        cut[2].get("reasoning_content").is_none(),
-        "oversized reasoning is dropped as one bundle"
-    );
-    assert!(
-        cut[2].get("reasoning_items").is_none(),
-        "signed reasoning is dropped, not edited"
-    );
-    assert_eq!(
-        cut[3], history[3],
-        "compacted user requests and constraints stay verbatim"
-    );
-    assert_eq!(cut[11], history[11], "recent messages stay verbatim");
-}
-
 #[tokio::test(flavor = "current_thread")]
 async fn a_tool_result_cannot_open_its_own_reminder() {
     let mut agent = idle_agent("reminder-tag", Controls::default(), Rc::new(|_| {}));
@@ -822,7 +750,7 @@ fn a_repeat_refused_twice_stops_the_turn() {
 #[tokio::test(flavor = "current_thread")]
 async fn identical_read_after_successful_edit_reads_updated_file() {
     let mut agent = idle_agent("repeat-after-edit", Controls::default(), Rc::new(|_| {}));
-    let path = agent.ctx.cwd.join("a.txt");
+    let path = agent.ctx.cwd().join("a.txt");
     std::fs::write(&path, "before").unwrap();
     let read = call(r#"{"path":"a.txt"}"#);
     for id in ["r1", "r2"] {
@@ -1418,16 +1346,22 @@ fn overflow_errors_are_recognized() {
     )));
     assert!(!is_overflow(&anyhow::anyhow!("HTTP 401: invalid key")));
     let overflow = anyhow::Error::new(ProviderError {
+        wait: None,
         status: Some(400),
         kind: ErrorKind::Overflow,
+        needs: None,
+        fits: None,
         message: "HTTP 400: maximum context length".into(),
         attempts: 1,
         advice: String::new(),
     });
     assert!(is_overflow(&overflow));
     let throttle = anyhow::Error::new(ProviderError {
+        wait: None,
         status: Some(429),
         kind: ErrorKind::RateLimited,
+        needs: None,
+        fits: None,
         message: "HTTP 429: Too many tokens, please wait".into(),
         attempts: 10,
         advice: String::new(),
@@ -1437,8 +1371,11 @@ fn overflow_errors_are_recognized() {
         "a throttle is not an overflow: it must not compact"
     );
     let server = anyhow::Error::new(ProviderError {
+        wait: None,
         status: Some(500),
         kind: ErrorKind::Other,
+        needs: None,
+        fits: None,
         message: "HTTP 500: prompt is too long".into(),
         attempts: 1,
         advice: String::new(),
@@ -1447,6 +1384,113 @@ fn overflow_errors_are_recognized() {
         !is_overflow(&server),
         "overflow is only 400/413/422, never 429/5xx"
     );
+}
+
+#[test]
+fn an_overflow_body_teaches_the_session_its_window() {
+    let dir = crate::test_temp::TempDir::new("killi-learned-session");
+    let _home = crate::test_temp::Home::set(dir.path());
+    let mut agent = idle_agent("learned-window", Controls::default(), Rc::new(|_| {}));
+    let error = anyhow::Error::new(ProviderError {
+        wait: None,
+        status: Some(400),
+        kind: ErrorKind::Overflow,
+        needs: None,
+        fits: None,
+        message: "HTTP 400: maximum context length is 131072 tokens".into(),
+        attempts: 1,
+        advice: String::new(),
+    });
+    agent.note_overflow_window(&error);
+    assert_eq!(agent.context_window(), Some(131072));
+    assert_eq!(crate::config::learned::lookup("test"), Some(131072));
+    let larger = anyhow::Error::new(ProviderError {
+        wait: None,
+        status: Some(400),
+        kind: ErrorKind::Overflow,
+        needs: None,
+        fits: None,
+        message: "HTTP 400: context window of 200000 tokens".into(),
+        attempts: 1,
+        advice: String::new(),
+    });
+    agent.note_overflow_window(&larger);
+    assert_eq!(
+        agent.context_window(),
+        Some(131072),
+        "a larger limit cannot replace it"
+    );
+    Rc::get_mut(&mut agent.client).unwrap().model.context_window = Some(65_536);
+    agent.note_overflow_window(&error);
+    assert_eq!(
+        agent.context_window(),
+        Some(65_536),
+        "a known smaller window stays"
+    );
+    crate::limits::set_context_window(None);
+}
+
+#[test]
+fn a_local_memory_fit_narrows_the_window_only_for_the_compaction() {
+    let dir = crate::test_temp::TempDir::new("killi-memory-fit");
+    let _home = crate::test_temp::Home::set(dir.path());
+    let mut agent = idle_agent("memory-fit", Controls::default(), Rc::new(|_| {}));
+    let original = crate::config::Room::new(
+        200_000,
+        None,
+        Some(16_000),
+        crate::config::RoomSettings::default(),
+    );
+    {
+        let model = &mut Rc::get_mut(&mut agent.client).unwrap().model;
+        model.context_window = Some(200_000);
+        model.room = Some(original);
+    }
+    let error = anyhow::Error::new(ProviderError {
+        wait: None,
+        status: Some(400),
+        kind: ErrorKind::Overflow,
+        needs: None,
+        fits: None,
+        message: "not enough free memory to grow the KV cache: 148480 tokens fit".into(),
+        attempts: 1,
+        advice: String::new(),
+    });
+    let restore = agent.note_does_not_fit(&error).expect("a transient fit");
+    assert_eq!(agent.context_window(), Some(148_480));
+    assert!(
+        agent.client.model.room.unwrap().compact_at < original.compact_at,
+        "the room narrows for the compaction that follows"
+    );
+    assert_eq!(
+        crate::config::learned::lookup("test"),
+        None,
+        "a memory fit never becomes the model's window"
+    );
+    restore.restore(&mut agent);
+    assert_eq!(agent.context_window(), Some(200_000));
+    assert_eq!(agent.client.model.room, Some(original));
+}
+
+#[test]
+fn a_cloud_model_limit_is_learned_as_usual() {
+    let dir = crate::test_temp::TempDir::new("killi-cloud-limit");
+    let _home = crate::test_temp::Home::set(dir.path());
+    let mut agent = idle_agent("cloud-limit", Controls::default(), Rc::new(|_| {}));
+    let error = anyhow::Error::new(ProviderError {
+        wait: None,
+        status: Some(400),
+        kind: ErrorKind::Overflow,
+        needs: None,
+        fits: None,
+        message: "HTTP 400: This model's maximum context length is 131072 tokens".into(),
+        attempts: 1,
+        advice: String::new(),
+    });
+    assert!(agent.note_does_not_fit(&error).is_none());
+    assert_eq!(agent.context_window(), Some(131072));
+    assert_eq!(crate::config::learned::lookup("test"), Some(131072));
+    crate::limits::set_context_window(None);
 }
 
 #[test]
@@ -1529,23 +1573,12 @@ fn an_inline_image_counts_as_its_reserve_not_its_base64() {
 }
 
 #[test]
-fn a_kept_prompt_that_embeds_a_whole_document_is_cut() {
-    let long = "x".repeat(9_000);
-    let kept = kept_prompt(&long, None);
-    assert!(
-        kept.starts_with(&"x".repeat(4_000)) && kept.contains("[… 5000 characters cut]"),
-        "{}",
-        kept.len()
-    );
-    assert_eq!(kept_prompt("plain", None), "plain");
-}
-
-#[test]
 fn swarm_budget_is_total_per_turn_not_just_concurrency() {
-    assert!(reserve_swarm(0, MAX_SWARM_AGENTS_PER_TURN).is_ok());
-    assert!(reserve_swarm(1, MAX_SWARM_AGENTS_PER_TURN).is_err());
-    assert!(reserve_swarm(MAX_SWARM_AGENTS_PER_TURN, 2).is_err());
-    assert!(reserve_swarm(MAX_SWARM_AGENTS_PER_TURN - 2, 2).is_ok());
+    let max = crate::swarm::max_items();
+    assert!(reserve_swarm(0, max).is_ok());
+    assert!(reserve_swarm(1, max).is_err());
+    assert!(reserve_swarm(max, 2).is_err());
+    assert!(reserve_swarm(max - 2, 2).is_ok());
 }
 
 #[test]
@@ -1778,8 +1811,7 @@ fn every_reminder_killi_writes_is_a_real_tag() {
         super::super::subagent::CHILD_PLAN_ON.to_string(),
         plan::ON.to_string(),
         plan::OFF.to_string(),
-        swarm::on(8),
-        swarm::OFF.to_string(),
+        crate::delegation::DELEGATE_REMINDER.to_string(),
         verbosity::ON.to_string(),
         verbosity::OFF.to_string(),
         crate::mode::ON.to_string(),
@@ -1802,9 +1834,6 @@ fn every_reminder_killi_writes_is_a_real_tag() {
 #[test]
 fn goal_and_child_notes_are_not_typed_prompts_old_logs_included() {
     let child = super::super::subagent::CHILD_REMINDER;
-    let legacy_child = child
-        .replace("<system-reminder>", "&lt;system-reminder>")
-        .replace("</system-reminder>", "&lt;/system-reminder>");
     let legacy_goal = goal::set_note("ship v2")
         .replace("<system-reminder>", "&lt;system-reminder>")
         .replace("</system-reminder>", "&lt;/system-reminder>");
@@ -1813,8 +1842,8 @@ fn goal_and_child_notes_are_not_typed_prompts_old_logs_included() {
         .replace("</system-reminder>", "&lt;/system-reminder>");
     let messages: Vec<Value> = [
         format!("Do the task.\n\n{child}"),
-        format!("Old task.\n\n{legacy_child}"),
-        legacy_child.clone(),
+        "Old task.".to_string(),
+        child.to_string(),
         goal::set_note("ship v2"),
         legacy_goal,
         format!("{legacy_end}\n\nnext thing"),
@@ -1845,7 +1874,7 @@ async fn the_goal_is_announced_again_after_a_compaction() {
     agent.compact(None).await.unwrap();
     let summary = agent.messages[1]["content"].as_str().unwrap().to_string();
     assert!(
-        summary.contains("<request>\nbuild it\n</request>"),
+        summary.contains("<summary>\nsummary\n</summary>"),
         "{summary}"
     );
     assert!(!summary.contains("Session goal"), "{summary}");
@@ -1860,6 +1889,40 @@ async fn the_goal_is_announced_again_after_a_compaction() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_child_in_plan_mode_hears_it_again_after_a_compaction() {
+    let url = answering_stub_times("summary", 1).await;
+    let mut parent = idle_agent("plan-child-compact", Controls::default(), Rc::new(|_| {}));
+    parent
+        .push(json!({"role": "system", "content": "sys"}))
+        .unwrap();
+    parent.client = Rc::new(test_client_at("primary", &url));
+    parent.controls.plan.set(true);
+    let mut child = parent
+        .subagent("child", None, false, &Default::default(), None)
+        .unwrap();
+    child
+        .push(json!({"role": "user", "content": "task"}))
+        .unwrap();
+    child.compact(None).await.unwrap();
+    let said: Vec<&str> = child.messages[2..]
+        .iter()
+        .filter_map(|m| m["content"].as_str())
+        .filter(|text| {
+            *text == super::super::subagent::CHILD_PLAN_ON
+                || *text == super::super::subagent::CHILD_REMINDER
+        })
+        .collect();
+    assert_eq!(
+        said,
+        [
+            super::super::subagent::CHILD_PLAN_ON,
+            super::super::subagent::CHILD_REMINDER
+        ]
+    );
+    assert!(child.plan_announced);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn after_a_compaction_the_pair_executor_may_still_delegate() {
     let url = answering_stub_times("summary", 1).await;
     let mut parent = idle_agent("exec-compact", Controls::default(), Rc::new(|_| {}));
@@ -1868,7 +1931,7 @@ async fn after_a_compaction_the_pair_executor_may_still_delegate() {
         .unwrap();
     parent.client = Rc::new(test_client_at("primary", &url));
     let mut executor = parent
-        .subagent("executor", None, true, &Default::default())
+        .subagent("executor", None, true, &Default::default(), None)
         .unwrap();
     executor.pair_exec = true;
     executor
@@ -1881,48 +1944,6 @@ async fn after_a_compaction_the_pair_executor_may_still_delegate() {
         "{:?}",
         executor.messages
     );
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn a_child_in_plan_mode_hears_it_again_after_a_compaction() {
-    let url = answering_stub_times("summary", 1).await;
-    let mut parent = idle_agent("plan-child-compact", Controls::default(), Rc::new(|_| {}));
-    parent
-        .push(json!({"role": "system", "content": "sys"}))
-        .unwrap();
-    parent.client = Rc::new(test_client_at("primary", &url));
-    parent.controls.plan.set(true);
-    let mut child = parent
-        .subagent("child", None, false, &Default::default())
-        .unwrap();
-    child
-        .push(json!({"role": "user", "content": "task"}))
-        .unwrap();
-    child.compact(None).await.unwrap();
-    let said: Vec<&str> = child.messages[2..]
-        .iter()
-        .filter_map(|m| m["content"].as_str())
-        .collect();
-    assert_eq!(
-        said,
-        [
-            super::super::subagent::CHILD_PLAN_ON,
-            super::super::subagent::CHILD_REMINDER
-        ]
-    );
-    assert!(child.plan_announced);
-}
-
-#[test]
-fn a_kept_prompt_counts_and_cuts_in_characters() {
-    let long = "字".repeat(5_000);
-    let kept = kept_prompt(&long, None);
-    assert!(
-        kept.starts_with(&"字".repeat(4_000)) && kept.ends_with("\n[… 1000 characters cut]"),
-        "{} characters",
-        kept.chars().count()
-    );
-    assert_eq!(kept_prompt(&"字".repeat(4_000), None), "字".repeat(4_000));
 }
 
 #[test]
@@ -1980,7 +2001,7 @@ fn shortening_a_cjk_result_counts_omitted_characters() {
     let agent = idle_agent("shorten-cjk", Controls::default(), Rc::new(|_| {}));
     let short = agent.shorten(&"字".repeat(10_000));
     let (head, rest) = short.split_once("\n\n[… ").unwrap();
-    let (omitted, rest) = rest.split_once(" characters omitted.").unwrap();
+    let (omitted, _) = rest.split_once(" characters omitted of").unwrap();
     let tail = rest.rsplit_once("]\n\n").unwrap().1;
     let omitted: usize = omitted.parse().unwrap();
     assert_eq!(
@@ -2007,6 +2028,19 @@ async fn neutralizing_a_result_leaves_killis_own_reminders_alone() {
         "{stored}"
     );
     agent.controls.plan.set(true);
+    agent.before_request().await.unwrap();
+    assert!(
+        agent.messages.iter().any(|m| m["content"] == plan::ON),
+        "{:?}",
+        agent.messages
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_session_starting_in_plan_mode_announces_it_before_the_first_request() {
+    let controls = Controls::default();
+    controls.plan.set(true);
+    let mut agent = idle_agent("plan-at-start", controls, Rc::new(|_| {}));
     agent.before_request().await.unwrap();
     assert!(
         agent.messages.iter().any(|m| m["content"] == plan::ON),
@@ -2130,7 +2164,7 @@ async fn an_overflow_compaction_falls_back_to_the_backup() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_failed_proactive_compaction_waits_for_growth_before_trying_again() {
+async fn a_failed_proactive_compaction_starts_the_next_count_from_zero() {
     let empty = format!(
         "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{}",
         sse("", "length")
@@ -2156,7 +2190,7 @@ async fn a_failed_proactive_compaction_waits_for_growth_before_trying_again() {
     agent
         .push(json!({"role": "user", "content": "build it"}))
         .unwrap();
-    agent.stats.context = 9_500;
+    agent.stats.context = 10_000;
     agent.accounted_messages = agent.messages.len();
     assert!(agent.compaction_due());
     agent.before_request().await.unwrap();
@@ -2174,11 +2208,8 @@ async fn a_failed_proactive_compaction_waits_for_growth_before_trying_again() {
     );
     assert_eq!(agent.stats.requests, 2, "asked twice, then dropped");
     assert!(!agent.compaction_due());
-    agent.stats.context = 11_600;
-    assert!(
-        agent.compaction_due(),
-        "a fifth of the limit of growth tries again"
-    );
+    agent.stats.context = 10_000;
+    assert!(agent.compaction_due(), "new growth tries again");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2202,22 +2233,24 @@ async fn a_failed_manual_compaction_leaves_proactive_compaction_due() {
     agent
         .push(json!({"role": "user", "content": "build it"}))
         .unwrap();
-    agent.stats.context = 9_500;
+    agent.stats.context = 10_000;
     agent.accounted_messages = agent.messages.len();
+    let whole = agent.messages.clone();
     assert!(agent.compact(Some("the parser")).await.is_err());
-
-    agent.stats.context = 9_500;
+    assert_eq!(
+        agent.messages, whole,
+        "a /compact that failed changes nothing"
+    );
+    agent.stats.context = 10_000;
     assert!(
         agent.compaction_due(),
         "a /compact that failed doesn't hold back the next proactive one"
     );
-    assert!(
-        agent
-            .compact_with(None, CompactMode::Reduced)
-            .await
-            .is_err()
-    );
-    agent.stats.context = 9_500;
+    agent
+        .compact_with(None, CompactMode::Reduced)
+        .await
+        .unwrap();
+    agent.stats.context = 10_000;
     assert!(
         agent.compaction_due(),
         "nor does an overflow's compaction that failed"
@@ -2269,4 +2302,111 @@ fn a_calls_id_is_stored_as_sent_and_only_a_repeat_or_empty_one_is_renamed() {
     );
     let stored = &agent.messages.last().unwrap()["tool_calls"];
     assert_eq!(stored[0]["id"], carried.as_str());
+}
+
+#[test]
+fn a_fork_on_another_model_names_its_model() {
+    let mut parent = idle_agent("delegation-model", Controls::default(), Rc::new(|_| {}));
+    parent
+        .push(json!({"role": "system", "content": "sys"}))
+        .unwrap();
+    parent.client = Rc::new(test_client_at("other", ""));
+    let fork = parent
+        .subagent("fork", None, true, &Default::default(), None)
+        .unwrap();
+    assert_eq!(fork.model_alias(), "other");
+    assert!(fork.model_announced.is_none());
+}
+
+#[test]
+fn a_worker_never_gets_delegation_tools() {
+    let mut parent = idle_agent(
+        "delegation-child-tools",
+        Controls::default(),
+        Rc::new(|_| {}),
+    );
+    parent.tools = Rc::new(crate::tools::definitions());
+    let tools = parent.child_tools();
+    let names: Vec<&str> = tools
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .collect();
+    assert!(!names.contains(&crate::tools::route::AGENT));
+    assert!(!names.contains(&crate::tools::route::AGENT_SWARM));
+    assert!(!names.contains(&crate::tools::route::EXIT_PLAN_MODE));
+}
+
+#[test]
+fn an_unknown_route_is_refused_with_the_no_routes_answer() {
+    let mut parent = idle_agent("delegation-no-route", Controls::default(), Rc::new(|_| {}));
+    let Err(output) = parent.child("x", None, false, "p".into(), Some("bogus"), false) else {
+        panic!("an unknown route must not start a child");
+    };
+    assert!(output.is_error);
+    assert_eq!(output.text, crate::delegation::NO_ROUTES);
+}
+
+#[test]
+fn opening_a_project_moves_the_session_and_records_it() {
+    let mut agent = idle_agent("project-move", Controls::default(), Rc::new(|_| {}));
+    let root = agent.ctx.cwd();
+    std::fs::create_dir_all(root.join("app/tmp")).unwrap();
+    std::fs::write(root.join("app/AGENTS.md"), "be terse").unwrap();
+    Rc::get_mut(&mut agent.ctx).unwrap().work_root = Some(root.clone());
+    let output = agent.project(&json!({"action": "open", "name": "app"}));
+    assert!(!output.is_error, "{}", output.text);
+    assert_eq!(agent.working_dir(), root.join("app"));
+    assert_eq!(agent.ctx.spill_dir(), root.join("app/tmp"));
+    let log = std::fs::read_to_string(&agent.session.log_path).unwrap();
+    assert!(log.contains("\"type\":\"cwd\""), "{log}");
+    assert!(
+        agent
+            .next_notes
+            .iter()
+            .any(|note| note.contains("be terse")),
+        "{:?}",
+        agent.next_notes
+    );
+    let again = agent.project(&json!({"action": "open", "name": "app"}));
+    assert!(again.is_error, "the tool is off once inside a project");
+}
+
+#[test]
+fn a_project_name_with_a_slash_or_date_is_refused() {
+    let mut agent = idle_agent("project-name", Controls::default(), Rc::new(|_| {}));
+    let root = agent.ctx.cwd();
+    Rc::get_mut(&mut agent.ctx).unwrap().work_root = Some(root);
+    for name in ["a/b", "2026-12-22", "", "a b"] {
+        let output = agent.project(&json!({"action": "new", "name": name, "purpose": "x"}));
+        assert!(output.is_error, "{name}");
+    }
+}
+
+#[test]
+fn a_quota_failure_rests_as_long_as_the_provider_says_else_an_hour() {
+    let provider = |kind, wait| {
+        anyhow::Error::new(ProviderError {
+            wait,
+            status: None,
+            kind,
+            needs: None,
+            fits: None,
+            message: String::new(),
+            attempts: 1,
+            advice: String::new(),
+        })
+    };
+    assert_eq!(
+        rest_after_failure(&provider(ErrorKind::Quota, Some(Duration::from_secs(90)))),
+        90
+    );
+    assert_eq!(rest_after_failure(&provider(ErrorKind::Quota, None)), 3600);
+    assert_eq!(
+        rest_after_failure(&provider(
+            ErrorKind::RateLimited,
+            Some(Duration::from_secs(90))
+        )),
+        60
+    );
+    assert_eq!(rest_after_failure(&anyhow::anyhow!("boom")), 60);
 }

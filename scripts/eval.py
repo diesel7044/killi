@@ -5,10 +5,10 @@
   python3 scripts/eval.py run [--tools killi,kimi,claude] [--tasks a,b] [--repeat N]
   python3 scripts/eval.py report                  docs/eval.md and docs/eval-{light,dark}.svg from the results
 
-Each task in evals/tasks/<name>/ has `task.toml` (kind, prompt, check), `repo/` (the starting
+Each task in tests/evals/tasks/<name>/ has `task.toml` (kind, prompt, check), `repo/` (the starting
 files, committed to a fresh git repo in a temporary folder), `check/` (files restored before the
 check runs, so a tool can't pass by editing the tests) and `solution/` (a reference answer).
-A run passes when the check command exits 0. Results are appended to evals/results.jsonl.
+A run passes when the check command exits 0. Results are appended to tests/evals/results.jsonl.
 
 killi and Kimi Code run EVAL_MODEL (default mimo/mimo-v2.6-pro); Claude Code runs its default
 model. Override binaries with KILLI_BIN, KIMI_BIN and CLAUDE_BIN.
@@ -28,9 +28,9 @@ from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-TASKS = ROOT / "evals/tasks"
-RESULTS = ROOT / "evals/results.jsonl"
-RUNS = ROOT / "evals/runs"
+TASKS = ROOT / "tests/evals/tasks"
+RESULTS = ROOT / "tests/evals/results.jsonl"
+RUNS = ROOT / "tests/evals/runs"
 MODEL = os.environ.get("EVAL_MODEL", "mimo/mimo-v2.6-pro")
 TIMEOUT = 20 * 60
 ENV = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")}

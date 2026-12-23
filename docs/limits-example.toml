@@ -1,0 +1,128 @@
+# Every runtime limit in this killi fork, listed in the order of the Limits struct.
+# Copy the keys you want under a [limits] table in ~/.killi/config.toml and uncomment them.
+# A key that is missing or 0 means no limit, except tool_output_bytes (a quarter of the
+# model's context window in bytes, 256000 when the window is unknown), compact_percent (85,
+# never above), web_search_results and web_search_max_results (8 and 20, capped by the search
+# APIs), snapshot_big_file_bytes (50 MiB, so undo does not copy models and disk images into
+# ~/.killi/snapshots; the agent still reads and edits such files) and the two LLM retry counts
+# (llm_attempts 10, llm_transport_attempts 3: without a cap a request the server keeps failing
+# is retried forever and the session hangs).
+# Times are in seconds and sizes in bytes. A misspelt key fails at start; a change applies at
+# the next start. The values below are upstream's; unset them to remove the limit, except the
+# retry counts, which fall back to the values shown.
+
+# bash tool
+# Seconds a bash call may run when the model gives no `timeout` (upstream: 60; default: no limit).
+# bash_timeout = 60
+# The most seconds a bash call, or a `wait` on one, may take (upstream: 300; default: no limit).
+# bash_max_timeout = 300
+# Output bytes a running command keeps in memory (upstream: 16 MiB; default: no limit).
+# bash_capture_bytes = 16777216
+# Output bytes kept from a finished background command no one has read (upstream: 1 MiB; default: no limit).
+# bash_finished_keep_bytes = 1048576
+
+# every tool result
+# Lines one tool result may carry (upstream: 2000; default: no limit).
+# tool_output_lines = 2000
+# Bytes one tool result may carry: a quarter of the model's context window in bytes, or 256000 when the window is unknown (upstream: 51200, 50 KB; default: window-derived).
+# tool_output_bytes = 51200
+# Characters one output line keeps before it is cut (upstream: 2000; default: no limit).
+# tool_line_chars = 2000
+# The largest file read and edit open (upstream: 10 MiB; default: no limit).
+# read_max_bytes = 10485760
+
+# grep and glob
+# Matches grep returns when the model gives no `limit` (upstream: 100; default: no limit).
+# search_matches = 100
+# Paths glob lists at most (upstream: 1000; default: no limit).
+# search_max_files = 1000
+# Files larger than this are skipped by grep (upstream: 10 MiB; default: no limit).
+# search_max_file_bytes = 10485760
+# Files one search may scan (upstream: 100000; default: no limit).
+# search_scan_files = 100000
+# Bytes one grep may scan in all (upstream: 1 GiB; default: no limit).
+# search_scan_bytes = 1073741824
+
+# web and images
+# The most bytes web_fetch downloads (upstream: 10 MiB; default: no limit).
+# web_download_bytes = 10485760
+# Seconds the headless browser may take for a page (upstream: 45; default: no limit).
+# web_browser_timeout = 45
+# Seconds a PDF may take to download and convert (upstream: 60; default: no limit).
+# web_pdf_timeout = 60
+# Web search results when the model gives no count: these are request parameters the search APIs cap themselves (upstream: 8; default: 8).
+# web_search_results = 8
+# The most web search results the model may ask for: the search APIs cap them (upstream: 20; default: 20).
+# web_search_max_results = 20
+# The most bytes of a generated picture downloaded from the image service's link (upstream: 25 MiB; default: no limit).
+# image_download_bytes = 26214400
+
+# model requests
+# Tries one model request makes before it gives up (upstream: 10; default: 10). Without a cap a
+# request the server keeps failing is retried forever and the session hangs; a retry count does
+# not limit what the agent can do.
+# llm_attempts = 10
+# Tries when the endpoint can't be reached at all (upstream: 3; default: 3). Without a cap a
+# request the server keeps failing is retried forever and the session hangs.
+# llm_transport_attempts = 3
+# Seconds one request may wait out rate limits in all (upstream: 180; default: no limit).
+# llm_max_wait = 180
+# Seconds a connection to the model's endpoint may take to open: with no limit, no connect timeout is set at all (upstream: 30; default: no timeout).
+# llm_connect_timeout = 30
+# Seconds the model's stream may go silent before the request fails: with no limit, no read timeout is set at all (upstream: 300; default: no timeout).
+# llm_read_timeout = 300
+
+# MCP servers
+# Seconds an MCP call may take when the server sets no timeout (upstream: 120; default: no limit).
+# mcp_timeout = 120
+# Seconds the eager MCP servers may take to start (upstream: 30; default: no limit).
+# mcp_eager_timeout = 30
+# The largest single message line the MCP broker passes (upstream: 32 MiB; default: no limit).
+# broker_line_bytes = 33554432
+
+# subagents and context
+# Subagents one `agent` call with several tasks runs at once (upstream: 4; default: no limit).
+# agent_group_parallel = 4
+# Background subagents that run at once (upstream: 4; default: no limit).
+# background_agents = 4
+# swarm_max_items = 128           # items one swarm may carry (default: 128, any number; 0 = default)
+# Percent of the context window at which compaction starts when `compact_at` is unset (upstream: 60; default: 85). killi never goes above 85, whatever is set.
+# compact_percent = 60
+
+# ~/.killi/memory.md
+# Entries the memory may hold (upstream: 20; default: no limit).
+# memory_items = 20
+# Bytes the whole memory may hold (upstream: 4096; default: no limit).
+# memory_bytes = 4096
+# Characters one entry may hold (upstream: 240; default: no limit).
+# memory_entry_chars = 240
+# Entries the agent saved on its own that are kept (upstream: 8; default: no limit).
+# memory_learned = 8
+
+# hooks
+# Output bytes kept from a hook (upstream: 64 KiB; default: no limit).
+# hook_output_bytes = 65536
+# Hook output bytes shown to the model (upstream: 16 KiB; default: no limit).
+# hook_model_text_bytes = 16384
+
+# terminal UI
+# Conversation entries fullscreen mode keeps for scrolling back; the oldest go past it (upstream: 20000; default: no limit).
+# fullscreen_entries = 20000
+# Files the @ menu lists at most (upstream: 20000; default: no limit).
+# mention_files = 20000
+
+# undo snapshots
+# Files an undo snapshot covers at most (upstream: 50000; default: no limit).
+# snapshot_max_files = 50000
+# Files larger than this stay out of undo snapshots, so undo never copies a model or a disk image into `~/.killi/snapshots`; the agent still reads and edits them (upstream: 50 MiB; default: 50 MiB).
+# snapshot_big_file_bytes = 52428800
+# Seconds one git step of a snapshot may take (upstream: 60; default: no limit).
+# snapshot_git_timeout = 60
+
+# other killi sessions
+# The most seconds a task sent to another session may run (upstream: 86400, one day; default: no limit).
+# peer_task_max_timeout = 86400
+# Seconds a task sent to another session may run when the sender gives no timeout (upstream: 600; default: no limit).
+# peer_task_timeout = 600
+# Seconds a question to another session may wait for its answer (upstream: 300; default: no limit).
+# peer_ask_timeout = 300

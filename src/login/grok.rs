@@ -95,6 +95,16 @@ fn credentials_path() -> PathBuf {
     killi_home().join("grok.json")
 }
 
+pub(crate) fn credentials_path_for(provider: &str) -> PathBuf {
+    let profile = provider
+        .strip_prefix("grok-")
+        .filter(|profile| !profile.is_empty());
+    match profile {
+        None => credentials_path(),
+        Some(name) => killi_home().join(format!("grok-{}.json", crate::config::custom_name(name))),
+    }
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -108,11 +118,12 @@ pub fn signed_in() -> bool {
         .is_some_and(|credentials| credentials.signed_in())
 }
 
-pub async fn access_token(
+pub async fn access_token_for(
     http: &reqwest::Client,
+    provider: &str,
     rejected: Option<&str>,
 ) -> Result<String, TokenError> {
-    access_token_at(http, &credentials_path(), TOKEN_URL, rejected).await
+    access_token_at(http, &credentials_path_for(provider), TOKEN_URL, rejected).await
 }
 
 async fn access_token_at(
@@ -239,8 +250,12 @@ struct Device {
     interval: Option<u64>,
 }
 
-pub async fn login() -> Result<()> {
+pub async fn login_for(provider_name: Option<&str>) -> Result<()> {
+    let provider = provider_name
+        .map(crate::config::custom_name)
+        .unwrap_or_else(|| "grok".to_string());
     let http = super::http_client()?;
+
     let endpoints = Endpoints {
         device: DEVICE_URL,
         token: TOKEN_URL,
@@ -256,7 +271,7 @@ pub async fn login() -> Result<()> {
     );
     super::open_browser(&url);
     let tokens = poll(&http, &endpoints, &device, Duration::from_secs(1)).await?;
-    let path = credentials_path();
+    let path = credentials_path_for(&provider);
     let access = {
         let _lock = Lock::acquire(&path, "Grok").await?;
         let mut credentials = Credentials::default();
@@ -280,16 +295,21 @@ pub async fn login() -> Result<()> {
             .collect();
         if !more.is_empty() {
             eprintln!(
-                "Your plan also lists {}; add one under the `grok` provider in ~/.killi/config.toml to use it.",
-                more.join(", ")
+                "Your plan also lists {}; add one under the `grok` provider in {} to use it.",
+                more.join(", "),
+                crate::config::place::display(&killi_home().join("config.toml"))
             );
         }
     }
     println!(
         "{}",
         crate::config::add_models(&Additions {
-            name: "grok".into(),
-            ours: |provider| provider.kind == "grok",
+            name: provider.clone(),
+            ours: if provider == "grok" {
+                |p| p.kind == "grok"
+            } else {
+                |_| false
+            },
             provider: toml::Table::from_iter([("type".to_string(), toml::Value::from("grok"))]),
             models,
             comment: "Your Grok subscription, signed in with `killi login grok`.",
@@ -368,8 +388,16 @@ async fn poll(
 }
 
 pub async fn logout() -> Result<()> {
-    let path = credentials_path();
+    logout_for(None).await
+}
+
+pub async fn logout_for(provider_name: Option<&str>) -> Result<()> {
+    let provider = provider_name
+        .map(crate::config::custom_name)
+        .unwrap_or_else(|| "grok".to_string());
+    let path = credentials_path_for(&provider);
     let mut credentials = Credentials::load(&path)?.unwrap_or_default();
+
     if !credentials.signed_in() {
         println!("killi isn't signed in to Grok.");
         return Ok(());

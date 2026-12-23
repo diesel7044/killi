@@ -20,10 +20,12 @@ mod palette;
 mod paste;
 mod peers;
 mod picker;
+mod routes;
 mod rows;
 mod run;
 mod schedule;
 mod select;
+mod settings;
 mod shell;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod skydive;
@@ -99,19 +101,25 @@ use format::{
 use input::newline_key;
 use notify::{TermState, copy_to_clipboard, first_line, notify, report};
 use pair::{pair_kickoff, pair_pick, pair_turn};
-use picker::{CustomFlow, ImageFlow, ModelPick, Picker, PickerChoice, ProviderFlow, SearchFlow};
+use picker::{
+    CustomFlow, ImageFlow, ModelPick, MultiFor, Picker, PickerChoice, ProviderArg, ProviderFlow,
+    SearchFlow, parse_arg,
+};
+use routes::RouteFlow;
 use rows::{
     aside_rows, ask_rows, choice_rows, diff_rows, first_sentence, handoff, help_rows, hidden_row,
     hint_row, is_bookkeeping, key_hints, label, placeholder, prompt_rows, question_rows,
-    queued_row, recap_rows, rule, shorten_path, snapshot_rows, tilde, title_rule, tool_icon,
-    tool_summary, tool_text, working_rows, wrap_items,
+    queued_row, recap_rows, rule, shorten_path, snapshot_rows, status_rows, tilde, title_rule,
+    tool_icon, tool_summary, tool_text, working_rows, wrap_items,
 };
 use run::{
     command_turn, flush_recap, goal_turn, handle_command, next_incoming, peer_label, prompt_turn,
-    provider_add, provider_custom, provider_custom_add, run_turn, show_events, wake_turn,
+    provider_add, provider_custom, provider_custom_add, provider_key_action, provider_key_add,
+    provider_key_add_named, run_turn, show_events, wake_turn,
 };
 use schedule::Schedule;
 use select::{InputRows, Selection, Spot};
+use settings::Settings;
 use start::{
     CURSOR_ROW, ENHANCED, RESUMED, TerminalGuard, leave_fullscreen, query_ground, resume_command,
     resumed, terminal_gone, wants_fullscreen,
@@ -157,11 +165,15 @@ pub struct Start {
     pub pick_session: bool,
 
     pub initial_prompt: Option<String>,
+
+    pub from: Option<PathBuf>,
 }
 
 fn follow_model(app: &mut App, agent: &Agent, config: &Config) {
-    let backup = agent.backup_display().or_else(|| agent.backup_alias());
-    if app.status.model != agent.model_display() || app.status.backup.as_deref() != backup {
+    let backup = agent
+        .backup_display_with_key()
+        .or_else(|| agent.backup_alias().map(str::to_string));
+    if app.status.model != agent.model_display_with_key() || app.status.backup != backup {
         app.show_model(agent, config);
     }
 }

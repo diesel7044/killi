@@ -40,10 +40,25 @@ impl Agent {
         {
             self.partial_swarm = None;
         }
+        if self.depth == 0
+            && super::super::persistent::progress_call(
+                call,
+                self.route(&call.name),
+                output.is_error,
+            )
+        {
+            self.controls.changed.set(true);
+        }
         if self.route(&call.name) == tools::route::Route::TodoWrite && !output.is_error {
             self.calls_since_todo = 0;
         } else {
             self.calls_since_todo += 1;
+        }
+        if let Some(note) =
+            super::super::leftovers::already_open_note(&self.ctx.opened.borrow(), call)
+        {
+            output.text.push('\n');
+            output.text.push_str(&note);
         }
         (self.sink)(Event::ToolEnd {
             id: id.into(),
@@ -55,9 +70,20 @@ impl Agent {
         if raw {
             output = neutralized(output);
         }
-        if output.text.len() > MAX_RESULT_BYTES {
+        let explicit = crate::limits::get()
+            .tool_output_bytes
+            .is_some_and(|n| n > 0);
+        let single = result_tokens(&output.text);
+        let used = self.step_output_tokens.get();
+        if output.text.len() > self.result_cap()
+            || (!explicit
+                && (single > SINGLE_RESULT_TOKENS
+                    || used.saturating_add(single) > STEP_RESULT_TOKENS))
+        {
             output.text = self.shorten(&output.text);
         }
+        self.step_output_tokens
+            .set(used.saturating_add(result_tokens(&output.text)));
         let result = same_as.unwrap_or_else(|| hash_text(&output.text));
         if same_as.is_none()
             && !parallel_read(call)
@@ -183,5 +209,38 @@ fn tail_of(text: &str) -> String {
         tail
     } else {
         format!("…{tail}")
+    }
+}
+
+const SINGLE_RESULT_TOKENS: u64 = 10_000;
+const STEP_RESULT_TOKENS: u64 = 25_000;
+
+fn result_tokens(text: &str) -> u64 {
+    let mut ascii = 0_u64;
+    let mut other = 0_u64;
+    for c in text.chars() {
+        if c.is_ascii() {
+            ascii += 1;
+        } else {
+            other += 1;
+        }
+    }
+    ascii.div_ceil(4) + other.div_ceil(2) + 4
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ascii_results_are_counted_at_four_characters_per_token() {
+        let english = "a".repeat(40_000);
+        assert_eq!(result_tokens(&english), SINGLE_RESULT_TOKENS + 4);
+        let russian = "ж".repeat(20_000);
+        assert_eq!(result_tokens(&russian), SINGLE_RESULT_TOKENS + 4);
+        assert_eq!(
+            result_tokens(&format!("{english}{russian}")),
+            2 * SINGLE_RESULT_TOKENS + 4
+        );
     }
 }

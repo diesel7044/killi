@@ -40,7 +40,7 @@ async fn skydive_rejects_the_whole_batch_before_any_call_runs() {
         }
     }
     assert_eq!(agent.stats.tool_calls, 0);
-    assert!(!agent.ctx.cwd.join("unexpected").exists());
+    assert!(!agent.ctx.cwd().join("unexpected").exists());
 }
 
 #[tokio::test(flavor = "current_thread")]

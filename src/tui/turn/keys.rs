@@ -28,6 +28,17 @@ impl App {
         if self.asking.is_some() {
             return self.on_key_asking(key);
         }
+        if self.picker_key_while_busy(key) {
+            return false;
+        }
+        if self.settings.is_some() {
+            let mut settings = self.settings.take().expect("settings is open");
+            let stays = settings.on_key(key, self);
+            if stays {
+                self.settings = Some(settings);
+            }
+            return false;
+        }
         if let Some(menu) = self.suggestions()
             && let Some(idle) = self.on_key_menu(key, &menu)
         {
@@ -52,6 +63,10 @@ impl App {
                 self.send_busy();
                 return self.take_pair_interrupt();
             }
+            KeyCode::Char('g') if ctrl => {
+                self.answer_now();
+                return false;
+            }
             KeyCode::Char('s') if ctrl => {
                 self.send_busy();
                 if self.take_pair_interrupt() {
@@ -68,6 +83,13 @@ impl App {
                 self.send_now = !self.controls.steer.borrow().is_empty();
                 return self.send_now;
             }
+            KeyCode::Up
+                if !ctrl
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                    && self.take_waiting_back() => {}
+            KeyCode::Char('x') if ctrl && self.drop_waiting() => {}
             _ => self.edit_key(key),
         }
         false

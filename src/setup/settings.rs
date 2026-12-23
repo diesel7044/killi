@@ -1,7 +1,9 @@
 use anyhow::Result;
 
+use std::rc::Rc;
+
 use crate::agent::Agent;
-use crate::config::{Config, DEFAULT_SWARM_PARALLEL};
+use crate::config::Config;
 use crate::mcp::Mcp;
 use crate::prompt;
 use crate::skills::Skills;
@@ -22,26 +24,52 @@ impl Setup {
         Ok(())
     }
 
+    pub fn reload_config_only(&mut self) -> Result<()> {
+        let config = Config::load()?;
+        self.settings.swarm_parallel = config.agent.swarm_parallel.unwrap_or(0);
+        crate::llm::pacer::set_parallel_cap(config.agent.swarm_parallel);
+        self.settings.max_steps = config.agent.max_steps();
+        self.settings.max_steps_interactive = config.agent.max_steps_interactive();
+        self.settings.subagent_timeout = subagent_timeout(&config);
+        self.settings.persistent_minutes = config
+            .agent
+            .persistent_minutes
+            .unwrap_or(crate::config::DEFAULT_PERSISTENT_MINUTES);
+        self.settings.global_max_subagents = config.agent.global_max_subagents.unwrap_or(0);
+        self.config = config;
+        Ok(())
+    }
+
     pub(super) fn refresh(&mut self, config: Config) {
         self.skills = Skills::discover(&self.cwd, &config.skills.dirs);
         self.rebuild_prompt(config.guidance());
         self.settings.skills = self.skills.clone();
         self.settings.search = config.search.settings();
-        self.settings.swarm_parallel = config
-            .agent
-            .swarm_parallel
-            .unwrap_or(DEFAULT_SWARM_PARALLEL)
-            .max(1);
+        self.settings.swarm_parallel = config.agent.swarm_parallel.unwrap_or(0);
+        crate::llm::pacer::set_parallel_cap(config.agent.swarm_parallel);
         self.settings.max_steps = config.agent.max_steps();
         self.settings.max_steps_interactive = config.agent.max_steps_interactive();
         self.settings.orchestrator = config.advisor_orchestrate;
         self.settings.subagent_timeout = subagent_timeout(&config);
+        self.settings.persistent_minutes = config
+            .agent
+            .persistent_minutes
+            .unwrap_or(crate::config::DEFAULT_PERSISTENT_MINUTES);
+        self.settings.global_max_subagents = config.agent.global_max_subagents.unwrap_or(0);
         self.config = config;
     }
 
     pub fn refresh_prompt(&mut self) {
         let guidance = self.config.guidance().to_string();
         self.rebuild_prompt(&guidance);
+    }
+
+    pub fn set_place(&mut self, cwd: std::path::PathBuf) {
+        self.cwd = cwd;
+        self.skills = Skills::discover(&self.cwd, &self.config.skills.dirs);
+        self.settings.skills = self.skills.clone();
+        self.settings.mcp = Rc::new(Mcp::load(&self.cwd));
+        self.refresh_prompt();
     }
 
     fn rebuild_prompt(&mut self, guidance: &str) {
@@ -52,12 +80,21 @@ impl Setup {
         };
         let memory = crate::memory::for_prompt();
         self.memory = memory.total;
-        self.prompt = prompt::build(&self.cwd, &listed, guidance, &memory.items);
+        let work_root = crate::work::root_if(&self.cwd, &self.config);
+        self.prompt = prompt::build_at(
+            &self.cwd,
+            &listed,
+            guidance,
+            &memory.items,
+            work_root.as_deref(),
+        );
         self.settings.instruction_files = self.prompt.instruction_files.clone();
     }
 
     pub fn set_swarm_parallel(&mut self, parallel: usize) {
-        self.settings.swarm_parallel = parallel.max(1);
+        let parallel = crate::config::swarm_parallel_or_default(parallel);
+        self.settings.swarm_parallel = parallel;
+        crate::llm::pacer::set_parallel_cap(Some(parallel));
     }
 
     pub fn set_search(&mut self, search: crate::config::SearchConfig) {

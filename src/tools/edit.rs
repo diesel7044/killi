@@ -2,7 +2,9 @@ use std::fs;
 
 use serde_json::Value;
 
-use super::files::{MAX_READ, TextFile};
+#[cfg(test)]
+use super::files::MAX_READ;
+use super::files::{TextFile, max_read};
 use super::{Context, Output, is_binary, resolve};
 
 const MAX_HUNKS: usize = 100;
@@ -14,6 +16,10 @@ struct Edit {
 }
 
 pub fn edit(ctx: &Context, args: &Value) -> Output {
+    edit_with(ctx, args, max_read())
+}
+
+pub(super) fn edit_with(ctx: &Context, args: &Value, read_cap: u64) -> Output {
     let Some(path) = args.get("path").and_then(Value::as_str) else {
         return Output::error("edit needs `path` and `edits`.");
     };
@@ -35,7 +41,7 @@ pub fn edit(ctx: &Context, args: &Value) -> Output {
             "{path} is not a regular file (a device, FIFO or socket may block, or never end); edit only edits regular files. Use bash instead."
         ));
     }
-    if meta.len() > MAX_READ {
+    if meta.len() > read_cap {
         return Output::error(format!(
             "{path} is {} MB, too large to edit whole. Edit part of it with bash (e.g. `sed -i`), or split it first.",
             meta.len() / (1024 * 1024)

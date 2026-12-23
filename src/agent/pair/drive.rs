@@ -100,33 +100,30 @@ impl Agent {
     fn pair_child(&mut self, role: Role, client: Client) -> Result<Agent> {
         let (mut session, used) = self.session.child(self.children + 1)?;
         self.children = used;
-        let tools = self.child_tools();
+        let tools = self.pair_tools();
         let messages = Rc::new(vec![self.messages[0].clone()]);
-        session.record(&json!({"type": "session", "id": session.id, "version": env!("CARGO_PKG_VERSION"), "model": client.model.alias, "context_window": client.model.context_window, "tools": *tools}))?;
+        let ctx = Rc::new(self.ctx.detached());
+        ctx.images.set(client.model.capabilities.image_in);
+        session.record(&json!({"type": "session", "id": session.id, "version": env!("CARGO_PKG_VERSION"), "model": client.model.alias, "context_window": client.model.context_window, "effort": client.model.thinking.label(), "tools": *tools}))?;
         session.record(&json!({"type": "compaction", "messages": *messages}))?;
         let mut agent = Agent {
             client: Rc::new(client),
+            local_guard: None,
             backup: self.backup.clone(),
             advisor: None,
             tools,
+            delegation: self.delegation.clone(),
             messages,
-            ctx: self.ctx.clone(),
+            ctx,
             cache_key: self.cache_key.clone(),
             session,
             stats: Stats::default(),
             controls: Controls {
-                steer: Rc::default(),
+                background: self.controls.background.clone(),
                 plan: Rc::new(Cell::new(role == Role::Mentor)),
-                swarm: Rc::default(),
-                verbosity: Rc::default(),
-                mode: Rc::default(),
                 skydive: Rc::default(),
-                goal: Rc::default(),
-                interactive: false,
-                aside: Rc::default(),
                 here: self.controls.here.clone(),
-                peer_notes: Rc::default(),
-                background: Rc::default(),
+                ..Controls::default()
             },
             settings: self.settings.clone(),
             budget: self.budget.clone(),
@@ -140,6 +137,11 @@ impl Agent {
             deferred_messages: Vec::new(),
             accounted_messages: 0,
             compact_floor: 0,
+            message_numbers: Vec::new(),
+            next_message_number: 1,
+            failed_summaries: 0,
+            auto_compaction_stopped: false,
+            step_output_tokens: Cell::new(0),
             swarm_used: 0,
             learned_this_turn: false,
             partial_swarm: None,
@@ -162,6 +164,8 @@ impl Agent {
             cut_off: Rc::default(),
             paused: Default::default(),
             children: 0,
+            pair: None,
+            pair_exec: role == Role::Executor,
             current_reply: 0,
             session_started: true,
             date: String::new(),
@@ -169,11 +173,13 @@ impl Agent {
             #[cfg(target_os = "macos")]
             skydive_window: Default::default(),
             instructions: self.instructions.clone(),
+            persistent_minutes: self.persistent_minutes,
+            clock: self.clock.clone(),
             next_notes: Vec::new(),
             pending_prompt: None,
             hook_notified: RefCell::default(),
-            pair: None,
-            pair_exec: role == Role::Executor,
+            #[cfg(test)]
+            result_cap_override: None,
         };
         if role == Role::Mentor {
             agent

@@ -4,7 +4,8 @@ use std::rc::Rc;
 use anyhow::Result;
 
 use crate::agent::{Agent, Controls, Settings, Sink};
-use crate::config::{Config, DEFAULT_SWARM_PARALLEL, ResolvedModel, Thinking};
+use crate::config::{Config, DEFAULT_PERSISTENT_MINUTES, ResolvedModel};
+use crate::delegation::{self, Delegation};
 use crate::llm::Client;
 use crate::mcp::Mcp;
 use crate::prompt;
@@ -48,15 +49,35 @@ impl Setup {
             }
             None => {}
         }
+        crate::config::prefetch(&config, requested.as_deref(), defer_key).await;
+        crate::limits::set_context_window(Self::start_window(
+            &config,
+            requested.as_deref(),
+            defer_key,
+        ));
         let skills = Skills::discover(cwd, &config.skills.dirs);
         let memory = crate::memory::for_prompt();
-        let prompt = prompt::build(cwd, &skills, config.guidance(), &memory.items);
+        let work_root = crate::work::root_if(cwd, &config);
+        let prompt = prompt::build_at(
+            cwd,
+            &skills,
+            config.guidance(),
+            &memory.items,
+            work_root.as_deref(),
+        );
         let mut tools = tools::definitions();
+        if work_root.is_some() {
+            tools.push(tools::project_definition());
+        }
         if !skills.is_empty() {
             tools.push(crate::skills::definition());
         }
         let mut mcp = Mcp::load(cwd);
         let mut notes = mcp.take_problems();
+        delegation::tool_definitions(&mut tools, &config);
+        if config.routes.is_empty() {
+            notes.push(delegation::ROUTE_NOTICE.to_string());
+        }
         if memory.total > memory.items.len() {
             notes.push(format!(
                 "memory.md holds {} entries; only the first {} fit in the prompt. /memory lists them all; remove some to make the rest apply.",
@@ -94,23 +115,33 @@ impl Setup {
             notes.extend(problems);
         }
         if let Some(alias) = &config.advisor_model {
-            match advisor_client(&config) {
-                Some(_) => tools.push(tools::advisor_definition()),
-                None => notes.push(format!(
-                    "advisor_model `{alias}` can't run (unknown, filtered or without a key), so sessions start without the advisor; /advisor picks another."
-                )),
+            let public_only = config
+                .models
+                .get(crate::config::split_key_suffix(alias).0)
+                .is_some_and(|model| model.public_only);
+            if public_only {
+                notes.push(format!(
+                    "advisor_model `{alias}` takes public data only, so the whole conversation would go to it; this session starts without the advisor. /advisor picks another."
+                ));
+            } else {
+                match advisor_client(&config) {
+                    Some(_) => tools.push(tools::advisor_definition()),
+                    None => notes.push(format!(
+                        "advisor_model `{alias}` can't run (unknown, filtered or without a key), so sessions start without the advisor; /advisor picks another."
+                    )),
+                }
             }
         }
         let settings = Settings {
             compact_at: config.agent.compact_at,
             budget: config.agent.budget(),
             plan_allow: config.agent.plan_allow.clone(),
-            swarm_parallel: config
-                .agent
-                .swarm_parallel
-                .unwrap_or(DEFAULT_SWARM_PARALLEL)
-                .max(1),
+            swarm_parallel: config.agent.swarm_parallel.unwrap_or(0),
             subagent_timeout: subagent_timeout(&config),
+            persistent_minutes: config
+                .agent
+                .persistent_minutes
+                .unwrap_or(DEFAULT_PERSISTENT_MINUTES),
             search: config.search.settings(),
             skills: skills.clone(),
             hooks: Rc::new(config.hooks.clone()),
@@ -119,8 +150,10 @@ impl Setup {
             max_steps: config.agent.max_steps(),
             max_steps_interactive: config.agent.max_steps_interactive(),
             peer_task: false,
+            global_max_subagents: config.agent.global_max_subagents.unwrap_or(0),
             orchestrator: config.advisor_orchestrate,
         };
+        let delegation = Rc::new(Delegation::for_session(config.clone()));
         Ok(Self {
             config,
             cwd: cwd.to_path_buf(),
@@ -130,6 +163,7 @@ impl Setup {
             tools,
             settings,
             skills,
+            delegation,
             memory: memory.total,
             notes,
             defer_key,
@@ -144,6 +178,24 @@ impl Setup {
         self.start_on(self.client(&self.last)?, controls, sink)
     }
 
+    fn start_window(config: &Config, requested: Option<&str>, defer_key: bool) -> Option<u64> {
+        let resolve = |alias: Option<&str>| match alias {
+            Some(alias) => config
+                .resolve(Some(alias))
+                .or_else(|error| {
+                    if defer_key {
+                        config.resolve_without_key(Some(alias))
+                    } else {
+                        Err(error)
+                    }
+                })
+                .ok(),
+            None if defer_key => config.resolve_without_key(None).ok(),
+            None => config.resolve(None).ok(),
+        };
+        resolve(requested).and_then(|model| model.context_window)
+    }
+
     pub fn start_on(&self, client: Client, controls: Controls, sink: Sink) -> Result<Agent> {
         let mut agent = Agent::new(
             client,
@@ -153,6 +205,7 @@ impl Setup {
             self.settings.clone(),
             controls,
             sink,
+            self.delegation.clone(),
         )?;
         if let Some(backup) = self.backup_client() {
             agent.set_backup(backup);
@@ -184,6 +237,7 @@ impl Setup {
             self.settings.clone(),
             controls,
             sink,
+            self.delegation.clone(),
         )?;
         self.arm_advisor(&mut agent);
         Ok(agent)
@@ -201,7 +255,9 @@ impl Setup {
         self.config
             .backup_model
             .as_deref()
-            .filter(|alias| self.config.model_allowed(alias))
+            .filter(|alias| {
+                self.config.model_allowed(alias) && self.config.resting(alias).is_none()
+            })
             .and_then(|alias| self.config.resolve(Some(alias)).and_then(Client::new).ok())
     }
 
@@ -225,6 +281,7 @@ impl Setup {
                     {
                         return Err(broken);
                     }
+                    crate::limits::set_context_window(None);
                     return Client::new(ResolvedModel::unconfigured());
                 }
                 Err(error) => return Err(error),
@@ -235,8 +292,9 @@ impl Setup {
             .as_ref()
             .filter(|e| chosen.is_some() && self.config.efforts(&model.alias).contains(e))
         {
-            model.thinking = Thinking::parse(effort);
+            model.thinking = self.config.thinking_for_effort(&model.alias, effort);
         }
+        crate::limits::set_context_window(model.context_window);
         Client::new(model)
     }
 }

@@ -10,7 +10,7 @@ use super::{
     arguments_object, cap_output, classify_stream_status, content_text, image_url, inverted_names,
     omitted_image, session_name, system_text, truncate, wire_id, wire_name,
 };
-use crate::config::{ResolvedModel, Thinking};
+use crate::config::ResolvedModel;
 
 pub(crate) const CLI_VERSION: &str = "1.88.5";
 
@@ -128,7 +128,8 @@ pub(super) fn prepare(
         .into_iter()
         .collect();
     let max_tokens = model
-        .max_output
+        .reply_tokens
+        .or(model.max_output)
         .map(|n| cap_output(model, messages, &tools, n).clamp(1, 131_072))
         .unwrap_or(64_000);
     let mut params = Map::new();
@@ -138,9 +139,9 @@ pub(super) fn prepare(
     params.insert("system".into(), system.into());
     params.insert("max_tokens".into(), max_tokens.into());
     params.insert("stream".into(), true.into());
-    if let Thinking::Effort(effort) = &model.thinking {
+    if let Some(effort) = model.thinking.wire_effort() {
         params.insert("reasoning".into(), json!({"effort": effort}));
-        params.insert("reasoning_effort".into(), effort.clone().into());
+        params.insert("reasoning_effort".into(), effort.into());
     }
     let thread = thread_id(cache_key);
     let body = json!({
@@ -166,7 +167,7 @@ pub(super) fn prepare(
         url: format!("{}/alpha/generate", model.base_url),
         body: serde_json::to_vec(&body)?,
         headers: vec![
-            ("authorization".into(), format!("Bearer {}", model.api_key)),
+            ("authorization".into(), format!("Bearer {}", model.key())),
             ("content-type".into(), "application/json".into()),
             ("user-agent".into(), "cli".into()),
             ("x-command-code-version".into(), CLI_VERSION.into()),

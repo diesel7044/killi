@@ -1,26 +1,19 @@
 use super::*;
+use crate::config::Thinking;
 
 fn model() -> ResolvedModel {
     ResolvedModel {
         alias: "commandcode/spark".into(),
         model: "meta/muse-spark-1.3-contributor".into(),
-        display_name: None,
         protocol: crate::config::Protocol::CommandCode,
         base_url: "https://api.commandcode.ai".into(),
         api_key: "user_key".into(),
-        headers: Default::default(),
-        tool_names: Default::default(),
-        session_header: None,
-        ca_file: None,
-        max_output: None,
-        context_window: None,
         capabilities: crate::config::Capabilities {
             image_in: true,
             ..Default::default()
         },
         thinking: Thinking::Effort("xhigh".into()),
-        cache_control: false,
-        plan: None,
+        ..ResolvedModel::unconfigured()
     }
 }
 

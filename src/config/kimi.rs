@@ -16,6 +16,16 @@ pub fn add(api_key: &str) -> Result<Added> {
     add_models(&additions(api_key))
 }
 
+pub fn add_named(wanted: Option<&str>, api_key: &str) -> Result<Added> {
+    let Some(wanted) = wanted else {
+        return add(api_key);
+    };
+    let mut preset = additions(api_key);
+    preset.name = crate::config::custom_name(wanted);
+    preset.ours = |_| false;
+    add_models(&preset)
+}
+
 fn additions(api_key: &str) -> Additions {
     let mut provider = toml::Table::new();
     provider.insert("type".into(), "openai".into());

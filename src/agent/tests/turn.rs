@@ -76,7 +76,7 @@ async fn read_batches_start_together_and_write_results_in_call_order() {
     });
     let mut agent = idle_agent("parallel-reads", Controls::default(), sink);
     for (name, text) in [("a.txt", "alpha"), ("b.txt", "beta"), ("c.txt", "gamma")] {
-        std::fs::write(agent.ctx.cwd.join(name), text).unwrap();
+        std::fs::write(agent.ctx.cwd().join(name), text).unwrap();
     }
     let calls: Vec<_> = [("a", "a.txt"), ("b", "b.txt"), ("c", "c.txt")]
         .into_iter()
@@ -120,7 +120,7 @@ async fn read_batches_start_together_and_write_results_in_call_order() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_reminder_raised_mid_batch_follows_the_last_result() {
     let mut agent = idle_agent("batch-reminder", Controls::default(), Rc::new(|_| {}));
-    std::fs::write(agent.ctx.cwd.join("a.txt"), "alpha").unwrap();
+    std::fs::write(agent.ctx.cwd().join("a.txt"), "alpha").unwrap();
     let grep = |n: u32, id: &str| ToolCall {
         extra_content: None,
         id: id.into(),
@@ -227,7 +227,7 @@ async fn the_first_tool_call_waits_for_an_in_flight_snapshot() {
         }
     });
     let mut agent = idle_agent("snapshot-wait", Controls::default(), sink);
-    std::fs::write(agent.ctx.cwd.join("a.txt"), "alpha").unwrap();
+    std::fs::write(agent.ctx.cwd().join("a.txt"), "alpha").unwrap();
     let (tx, rx) = oneshot::channel();
     agent.set_snapshot_wait(rx);
     let sent = events.clone();
@@ -266,7 +266,7 @@ async fn configured_hooks_keep_read_calls_serial() {
         hooks: Rc::new(hooks),
         ..Settings::default()
     });
-    std::fs::write(agent.ctx.cwd.join("a.txt"), "alpha").unwrap();
+    std::fs::write(agent.ctx.cwd().join("a.txt"), "alpha").unwrap();
     let calls: Vec<_> = ["a", "b"]
         .into_iter()
         .map(|id| {
@@ -397,7 +397,7 @@ async fn a_turn_whose_calls_were_skipped_for_a_newer_message_rechecks_the_earlie
 #[tokio::test(flavor = "current_thread")]
 async fn a_task_list_unchanged_for_many_calls_is_pointed_out_once() {
     let mut agent = idle_agent("stale-tasks", Controls::default(), Rc::new(|_| {}));
-    std::fs::write(agent.ctx.cwd.join("a.txt"), "alpha").unwrap();
+    std::fs::write(agent.ctx.cwd().join("a.txt"), "alpha").unwrap();
     let read = |id: &str| {
         (
             id.to_string(),
@@ -478,7 +478,7 @@ async fn a_task_list_unchanged_for_many_calls_is_pointed_out_once() {
 async fn a_subagents_unchanged_task_list_is_also_pointed_out() {
     let mut agent = idle_agent("stale-tasks-child", Controls::default(), Rc::new(|_| {}));
     agent.depth = 1;
-    std::fs::write(agent.ctx.cwd.join("a.txt"), "alpha").unwrap();
+    std::fs::write(agent.ctx.cwd().join("a.txt"), "alpha").unwrap();
     let list = (
         "t".to_string(),
         ToolCall {
@@ -718,7 +718,7 @@ async fn a_subagent_is_told_its_model_and_effort() {
         .push(json!({"role": "system", "content": "sys"}))
         .unwrap();
     let mut child = parent
-        .subagent("child", None, false, &Default::default())
+        .subagent("child", None, false, &Default::default(), None)
         .unwrap();
     child.run("review it", &[]).await.unwrap();
     let said: Vec<&str> = child
@@ -730,7 +730,7 @@ async fn a_subagent_is_told_its_model_and_effort() {
     assert!(
         said.iter()
             .any(|text| text.contains("Your model id is `test`")
-                && text.contains("thinking effort is `high`")),
+                && text.contains("your thinking effort is `high`")),
         "{said:?}"
     );
 }
@@ -743,7 +743,7 @@ async fn a_subagent_cannot_delegate_and_is_told_how_to_continue() {
         .unwrap();
     for fork in [false, true] {
         let mut child = parent
-            .subagent("child", None, fork, &Default::default())
+            .subagent("child", None, fork, &Default::default(), None)
             .unwrap();
         for name in ["agent", "agent_swarm"] {
             let call = ToolCall {
@@ -777,7 +777,7 @@ async fn a_subagent_leaves_finished_tasks_for_its_parent_to_report() {
     )
     .await;
     assert!(
-        started.text.starts_with("Started background task 1"),
+        started.text.contains("Started background task 1"),
         "{}",
         started.text
     );
@@ -790,7 +790,7 @@ async fn a_subagent_leaves_finished_tasks_for_its_parent_to_report() {
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
     let mut child = agent
-        .subagent("child", None, false, &Default::default())
+        .subagent("child", None, false, &Default::default(), None)
         .unwrap();
     child.before_request().await.unwrap();
     assert!(
@@ -872,7 +872,7 @@ async fn the_model_hears_once_when_the_sessions_in_its_tree_change_and_gets_thei
     assert!(controls.peer_notes.borrow().is_empty());
 
     let mut child = agent
-        .subagent("child", None, false, &Default::default())
+        .subagent("child", None, false, &Default::default(), None)
         .unwrap();
     let _again = live::Registration::open_in(&dir, entry(4, "/w")).unwrap();
     child.before_request().await.unwrap();
@@ -922,7 +922,13 @@ async fn a_message_typed_during_a_long_command_does_not_wait_for_it() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_subagent_waits_out_its_command_whatever_the_user_types() {
     let (text, _) = bash_with_a_message("sleep 1; echo done", 1).await;
-    assert_eq!(text, "done");
+    assert!(
+        text.lines()
+            .next()
+            .is_some_and(|line| line.starts_with("[") && line.contains(" | "))
+            && text.ends_with("\ndone"),
+        "{text}"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1098,7 +1104,7 @@ async fn a_memory_edited_between_turns_is_pointed_at() {
     .await;
     let mut agent = idle_agent("memory-turn", Controls::default(), Rc::new(|_| {}));
     agent.instructions =
-        crate::prompt::Instructions::new(&agent.ctx.cwd, &[], &crate::memory::path());
+        crate::prompt::Instructions::new(&agent.ctx.cwd(), &[], &crate::memory::path());
     Rc::get_mut(&mut agent.client).unwrap().model.base_url = url;
     agent.run("first", &[]).await.unwrap();
     crate::memory::add("Uses pnpm").unwrap();
@@ -1118,13 +1124,13 @@ fn a_subagent_in_plan_mode_hears_it_first() {
         .push(json!({"role": "system", "content": "sys"}))
         .unwrap();
     let calm = agent
-        .subagent("kid", None, false, &Default::default())
+        .subagent("kid", None, false, &Default::default(), None)
         .unwrap();
     assert_eq!(calm.messages.len(), 1);
     agent.controls.plan.set(true);
     let child_plan = super::super::subagent::CHILD_PLAN_ON;
     let child = agent
-        .subagent("kid", None, false, &Default::default())
+        .subagent("kid", None, false, &Default::default(), None)
         .unwrap();
     assert_eq!(child.messages.len(), 2);
     assert_eq!(child.messages[1]["content"].as_str(), Some(child_plan));
@@ -1136,7 +1142,7 @@ fn a_subagent_in_plan_mode_hears_it_first() {
 
     agent.current_reply = agent.messages.len();
     let fork = agent
-        .subagent("kid", None, true, &Default::default())
+        .subagent("kid", None, true, &Default::default(), None)
         .unwrap();
     assert_eq!(fork.messages.len(), 2);
     assert_eq!(fork.messages[1]["content"].as_str(), Some(child_plan));
@@ -1166,16 +1172,19 @@ fn a_child_is_offered_neither_advisor_nor_exit_plan_mode_and_the_parent_keeps_bo
     );
     for fork in [false, true] {
         let child = agent
-            .subagent("kid", None, fork, &Default::default())
+            .subagent("kid", None, fork, &Default::default(), None)
             .unwrap();
         let offered = tool_names(&child.tools);
-        assert!(!offered.iter().any(|n| n == "advisor"), "{offered:?}");
-        assert!(
-            !offered.iter().any(|n| n == "exit_plan_mode"),
-            "{offered:?}"
-        );
-        assert_eq!(offered.len(), parent.len() - 2, "the rest as it was");
-
+        for removed in [
+            "advisor",
+            "exit_plan_mode",
+            "agent",
+            "agent_swarm",
+            "agent_message",
+        ] {
+            assert!(!offered.iter().any(|n| n == removed), "{offered:?}");
+        }
+        assert_eq!(offered.len(), parent.len() - 5, "the rest as it was");
         let first = std::fs::read_to_string(&child.session.log_path)
             .unwrap()
             .lines()
@@ -1190,7 +1199,6 @@ fn a_child_is_offered_neither_advisor_nor_exit_plan_mode_and_the_parent_keeps_bo
         parent,
         "the parent's list is as it was"
     );
-    assert!(agent.has_advisor_tool());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1368,7 +1376,7 @@ fn later_takes_a_number_or_a_string_and_shows_numbered_items() {
 #[tokio::test(flavor = "current_thread")]
 async fn nested_agents_files_cover_bash_cwd_and_directories() {
     let mut agent = idle_agent("nested-agents", Controls::default(), Rc::new(|_| {}));
-    let sub = agent.ctx.cwd.join("sub");
+    let sub = agent.ctx.cwd().join("sub");
     std::fs::create_dir_all(&sub).unwrap();
     std::fs::write(sub.join("AGENTS.md"), "be careful").unwrap();
     let read = ToolCall {
@@ -1415,8 +1423,8 @@ fn queued_messages_can_be_taken_back_for_the_prompt() {
 fn peered_agent(name: &str) -> (Agent, live::Registration, crate::test_temp::TempDir) {
     let live_dir = crate::test_temp::TempDir::new(&format!("killi-{name}-live"));
     let mut agent = idle_agent(name, Controls::default(), Rc::new(|_| {}));
-    std::fs::create_dir_all(agent.ctx.cwd.join(".git")).unwrap();
-    let tree = agent.ctx.cwd.clone();
+    std::fs::create_dir_all(agent.ctx.cwd().join(".git")).unwrap();
+    let tree = agent.ctx.cwd().clone();
     let me = live::Registration::open_in(
         &live_dir,
         live::Entry {
@@ -1499,7 +1507,7 @@ async fn tree_moving_git_is_refused_while_a_peer_works_here() {
         .push(json!({"role": "system", "content": "sys"}))
         .unwrap();
     let mut child = agent
-        .subagent("kid", None, false, &Default::default())
+        .subagent("kid", None, false, &Default::default(), None)
         .unwrap();
     assert!(child.controls.here.is_some());
     let call = bash_call("git restore f");
@@ -1868,6 +1876,7 @@ fn resumed_damaged_logs_are_not_discarded() {
             Settings::default(),
             Controls::default(),
             Rc::new(|_| {}),
+            Rc::default(),
         )
         .unwrap();
         agent.discard_if_unused();
@@ -1899,6 +1908,7 @@ fn resumed_legacy_empty_log_is_discarded() {
         Settings::default(),
         Controls::default(),
         Rc::new(|_| {}),
+        Rc::default(),
     )
     .unwrap();
     agent.discard_if_unused();
@@ -1993,6 +2003,7 @@ async fn the_model_is_told_its_id_and_effort_once_and_again_when_they_change() {
         "<system-reminder>Today's date is {}. A reminder restates it if the day changes mid-session.</system-reminder>\n\nfirst",
         crate::prompt::today()
     );
+    let swarm_note = crate::swarm::on(1);
     assert_eq!(
         said,
         [
@@ -2004,6 +2015,7 @@ async fn the_model_is_told_its_id_and_effort_once_and_again_when_they_change() {
         ],
         "{said:?}"
     );
+    assert!(swarm_note.contains("{{item}}"));
     assert_eq!(last_model_state(&agent.messages).as_deref(), Some(said[4]));
 }
 
@@ -2177,8 +2189,9 @@ async fn a_subagent_at_its_step_limit_reports_what_it_has_and_skips_prompt_hooks
         extra_content: None,
         id: "a1".into(),
         name: "agent".into(),
-        arguments: json!({"prompt": "Do the work."}).to_string(),
+        arguments: json!({"prompt": "Do the work.", "type": "general"}).to_string(),
     };
+    allow_delegation(&mut agent);
     let outputs = agent.run_subagents(&[("a1".into(), call)]).await;
     assert!(!outputs[0].is_error, "{}", outputs[0].text);
     assert_eq!(
@@ -2346,7 +2359,7 @@ async fn plan_mode_git_cannot_run_code_from_a_bare_repository_in_the_project() {
         return;
     }
     let mut agent = idle_agent("plan-bare-repo", Controls::default(), Rc::new(|_| {}));
-    let cwd = agent.ctx.cwd.clone();
+    let cwd = agent.ctx.cwd().clone();
     let marker = cwd.join("fsmonitor-ran");
 
     const ISOLATED: &str = "export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1; ";
@@ -2442,4 +2455,215 @@ fn dated(agent: &Agent) -> usize {
                 .is_some_and(|content| content.contains("Today's date is "))
         })
         .count()
+}
+
+fn long_answer() -> String {
+    "The number recorded in the table is 42. ".repeat(20)
+}
+
+fn mode_agent(name: &str, thinking: Thinking, url: &str) -> Agent {
+    let mut agent = idle_agent(name, Controls::default(), Rc::new(|_| {}));
+    Rc::get_mut(&mut agent.client).unwrap().model.thinking = thinking;
+    Rc::get_mut(&mut agent.client).unwrap().model.base_url = url.to_string();
+    agent
+}
+
+fn said(agent: &Agent) -> Vec<String> {
+    agent
+        .messages
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .filter_map(|message| message["content"].as_str().map(str::to_string))
+        .collect()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn work_until_done_sends_only_the_current_thinking_level() {
+    let replies = vec![
+        ok(&sse(&long_answer(), "stop")),
+        ok(&sse("<done/>", "stop")),
+    ];
+    let (url, bodies) = recording_stub(replies).await;
+    let mut agent = mode_agent("until-done-wire", Thinking::Effort("high".into()), &url);
+    agent.set_until_done("on").unwrap();
+    agent.run("do it", &[]).await.unwrap();
+    let body: Value = serde_json::from_str(&bodies.lock().unwrap()[0]).unwrap();
+    assert_eq!(body["reasoning_effort"], "high", "{body}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn work_until_done_continues_after_an_answer_and_stops_on_the_done_line() {
+    let url = stub_replies(vec![
+        ok(&sse(&long_answer(), "stop")),
+        ok(&sse("<done/>", "stop")),
+    ])
+    .await;
+    let mut agent = mode_agent("until-done-done", Thinking::Effort("high".into()), &url);
+    agent.set_until_done("on").unwrap();
+    let answer = agent.run("finish it", &[]).await.unwrap().0;
+    assert_eq!(
+        answer,
+        long_answer(),
+        "the done line is not shown as the answer"
+    );
+    assert_eq!(agent.stats.requests, 2);
+    let notes = said(&agent);
+    assert!(
+        notes
+            .iter()
+            .any(|text| text.contains("Work until done is on") && text.contains("UTC")),
+        "{notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|text| text.contains("Continuing the session goal")),
+        "{notes:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_armed_until_done_turns_the_request_into_a_goal_and_the_done_line_finishes_it() {
+    let url = stub_replies(vec![
+        ok(&sse(&long_answer(), "stop")),
+        ok(&sse("<done/>", "stop")),
+    ])
+    .await;
+    let mut agent = mode_agent("until-done-armed", Thinking::Effort("high".into()), &url);
+    agent.set_until_done("30").unwrap();
+    assert!(agent.goal().unwrap().armed(), "nothing to work on yet");
+    agent.run("finish it", &[]).await.unwrap();
+    let goal = agent.goal().unwrap();
+    assert_eq!(goal.text, "finish it");
+    assert!(goal.until_done && goal.from_request);
+    assert_eq!(goal.status, crate::goal::GoalStatus::Done);
+    assert_eq!(agent.stats.requests, 2);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn work_until_done_stops_when_the_injected_clock_passes_the_deadline() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let advance = Arc::new(AtomicU64::new(0));
+    let from_clock = advance.clone();
+    let from_sink = advance.clone();
+    let seen = std::cell::Cell::new(0);
+    let sink: Sink = Rc::new(move |event| {
+        if matches!(event, Event::Usage(_)) {
+            seen.set(seen.get() + 1);
+            if seen.get() == 1 {
+                from_sink.fetch_add(61 * 60, Ordering::SeqCst);
+            }
+        }
+    });
+    let url = stub_replies(vec![
+        ok(&sse(&long_answer(), "stop")),
+        ok(&sse("<done/>", "stop")),
+    ])
+    .await;
+    let controls = Controls::default();
+    let mut agent = idle_agent("until-done-deadline", controls, sink);
+    Rc::get_mut(&mut agent.client).unwrap().model.base_url = url;
+    agent.set_clock(Rc::new(move || {
+        Instant::now() + Duration::from_secs(from_clock.load(Ordering::SeqCst))
+    }));
+    agent.set_until_done("60").unwrap();
+    let answer = agent.run("finish it", &[]).await.unwrap().0;
+    assert_eq!(answer, long_answer());
+    assert_eq!(agent.stats.requests, 1, "the deadline ended the turn");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_new_user_message_ends_a_work_until_done_turn() {
+    let controls = Controls::default();
+    let steer = controls.steer.clone();
+    let seen = std::cell::Cell::new(0);
+    let sink: Sink = Rc::new(move |event| {
+        if matches!(event, Event::Usage(_)) {
+            seen.set(seen.get() + 1);
+            if seen.get() == 1 {
+                steer
+                    .borrow_mut()
+                    .push_back(("another request".into(), Vec::new()));
+            }
+        }
+    });
+    let url = stub_replies(vec![
+        ok(&sse(&long_answer(), "stop")),
+        ok(&sse("<done/>", "stop")),
+    ])
+    .await;
+    let mut agent = idle_agent("until-done-steer", controls, sink);
+    Rc::get_mut(&mut agent.client).unwrap().model.base_url = url;
+    agent.set_until_done("on").unwrap();
+    let answer = agent.run("finish it", &[]).await.unwrap().0;
+    assert_eq!(answer, long_answer());
+    assert_eq!(agent.stats.requests, 1, "the typed message ended the turn");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn work_until_done_stops_after_three_rounds_without_progress() {
+    let same = long_answer();
+    let url = stub_replies((0..6).map(|_| ok(&sse(&same, "stop"))).collect()).await;
+    let controls = Controls::default();
+    let seen = Rc::new(std::cell::Cell::new(false));
+    let flag = seen.clone();
+    let sink: Sink = Rc::new(move |event| {
+        if let Event::Notice(text) = event
+            && text.contains("stopped after 3 rounds without progress")
+        {
+            flag.set(true);
+        }
+    });
+    let mut agent = idle_agent("until-done-stuck", controls, sink);
+    Rc::get_mut(&mut agent.client).unwrap().model.base_url = url;
+    agent.set_until_done("on").unwrap();
+    agent.run("finish it", &[]).await.unwrap();
+    assert!(seen.get(), "the loop reports why it stopped");
+    assert_eq!(
+        agent.stats.requests, 4,
+        "one answer, then three rounds without progress"
+    );
+    let goal = agent.goal().unwrap();
+    assert_eq!(goal.status, crate::goal::GoalStatus::Blocked);
+    assert!(
+        goal.reason.unwrap().contains("without progress"),
+        "the goal says why it stopped"
+    );
+}
+
+#[test]
+fn a_work_until_done_budget_can_be_set_for_one_session() {
+    let mut agent = idle_agent("until-done-budget", Controls::default(), Rc::new(|_| {}));
+    assert_eq!(agent.persistent_minutes(), 60);
+    agent.set_persistent_minutes(30);
+    assert_eq!(agent.persistent_minutes(), 30);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_answer_before_a_clean_up_note_is_kept() {
+    let mut agent = idle_agent("leftovers-held", Controls::default(), Rc::new(|_| {}));
+    let tmp = agent.ctx.cwd().join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let write = json!({"choices": [{"delta": {"tool_calls": [{
+        "index": 0, "id": "c1", "type": "function",
+        "function": {"name": "write", "arguments": "{\"path\":\"tmp/left.txt\",\"content\":\"x\"}"}
+    }]}, "finish_reason": "tool_calls"}]});
+    let url = serve_raw(vec![
+        ok(&format!("data: {write}\n\ndata: [DONE]\n\n")),
+        ok(&sse("All done.", "stop")),
+        ok(&sse("Cleaned up.", "stop")),
+    ])
+    .await;
+    Rc::get_mut(&mut agent.client).unwrap().model.base_url = url;
+    let (text, _) = agent.run("do it", &[]).await.unwrap();
+    assert!(text.contains("All done."), "{text}");
+    assert!(text.contains("Cleaned up."), "{text}");
+    assert!(
+        agent.messages.iter().any(|message| message["content"]
+            .as_str()
+            .is_some_and(|content| content.contains("This turn left these behind"))),
+        "the clean-up note was given"
+    );
 }

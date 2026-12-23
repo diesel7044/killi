@@ -41,6 +41,7 @@ impl Agent {
         if let Some(wait) = self.snapshot_wait.take() {
             let _ = wait.await;
         }
+        self.step_output_tokens.set(0);
         let mut batch = Batch::default();
         if calls.len() > 1 && calls.iter().any(|(_, call)| call.name == "skydive") {
             for (id, call) in calls {
@@ -70,7 +71,7 @@ impl Agent {
                     &tools::summary(
                         &call.name,
                         &parse_args(call).unwrap_or_default(),
-                        &self.ctx.cwd,
+                        &self.ctx.cwd(),
                     ),
                 );
                 let started = Instant::now();
@@ -93,7 +94,7 @@ impl Agent {
                             tools::summary(
                                 &call.name,
                                 &parse_args(call).unwrap_or_default(),
-                                &self.ctx.cwd,
+                                &self.ctx.cwd(),
                             ),
                             image.clone(),
                         ));
@@ -138,7 +139,7 @@ impl Agent {
                     tools::summary(
                         &call.name,
                         &parse_args(call).unwrap_or_default(),
-                        &self.ctx.cwd,
+                        &self.ctx.cwd(),
                     ),
                     image,
                 ));
