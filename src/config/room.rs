@@ -1,5 +1,7 @@
 use std::cmp::min;
 
+use super::CompactAt;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Room {
     pub window: u64,
@@ -17,7 +19,7 @@ pub struct RoomSettings {
     pub verbatim_tokens: Option<u64>,
     pub user_tokens: Option<u64>,
     pub after_compact_tokens: Option<u64>,
-    pub agent_compact_at: Option<u64>,
+    pub agent_compact_at: Option<CompactAt>,
 }
 
 impl Room {
@@ -42,10 +44,15 @@ impl Room {
             .saturating_sub(thinking_tokens.unwrap_or(0))
             .saturating_sub(reply)
             .clamp(window / 2, window.saturating_sub(summary_tokens));
+        let agent_cap = settings
+            .agent_compact_at
+            .map(|at| at.tokens(Some(window)))
+            .filter(|cap| *cap > 0)
+            .unwrap_or(u64::MAX);
         let compact_at = settings
             .compact_at
             .unwrap_or(base)
-            .min(settings.agent_compact_at.unwrap_or(u64::MAX))
+            .min(agent_cap)
             .min(window.saturating_sub(summary_tokens))
             .max(1);
 
@@ -85,8 +92,8 @@ fn defaults(window: u64) -> (u64, u64, u64, u64) {
             (20_000, 16_000, 5_000, 45_000)
         }
     } else {
-        let after = (window * 15 / 100).clamp(100_000, window / 2);
-        (32_000, after * 60 / 100, 20_000, after)
+        let after = ((window as u128 * 15 / 100) as u64).clamp(100_000, window / 2);
+        (32_000, (after as u128 * 60 / 100) as u64, 20_000, after)
     }
 }
 
@@ -142,7 +149,7 @@ mod tests {
             RoomSettings {
                 summary_tokens: Some(999_999),
                 after_compact_tokens: Some(999_999),
-                agent_compact_at: Some(100_000),
+                agent_compact_at: Some(super::CompactAt::Tokens(100_000)),
                 ..RoomSettings::default()
             },
         );

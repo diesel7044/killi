@@ -175,6 +175,39 @@ impl App {
         self.route_note.take()
     }
 
+    pub(super) fn refresh_delegation_config(&self) {
+        let Some(delegation) = &self.delegation else {
+            return;
+        };
+        if let Ok(config) = Config::load() {
+            delegation.set_config(config);
+        }
+    }
+
+    pub(super) fn route_question_dismissed(&mut self) {
+        let Some(flow) = self.routes.take() else {
+            return;
+        };
+        self.commit(format!("{DIM}  (dismissed){RESET}"));
+        let Ok(config) = Config::load() else {
+            return;
+        };
+        match flow.ask {
+            RouteAsk::Name => self.open_route_list(&config),
+            RouteAsk::Purpose | RouteAsk::Remove => {
+                let Some(name) = flow.name.as_deref() else {
+                    return self.open_route_list(&config);
+                };
+                let Some(entry) = config.routes.get(name) else {
+                    return self.open_route_list(&config);
+                };
+                self.routes = Some(RouteFlow::of(name, entry));
+                let edit = self.route_edit_picker(name, entry);
+                self.picker = Some(edit);
+            }
+        }
+    }
+
     pub(super) fn route_answer(&mut self, answer: &str) {
         let Some(mut flow) = self.routes.take() else {
             return self.search_answer(answer, false);
@@ -210,14 +243,39 @@ impl App {
                     self.routes = Some(flow);
                     return self.route_ask_purpose();
                 }
-                flow.purpose = one_line(answer);
-                self.routes = Some(flow);
-                self.route_announce_purpose();
+                let purpose = answer.split_whitespace().collect::<Vec<_>>().join(" ");
+                flow.purpose = purpose;
+                let name = flow.name.clone();
                 let config = match Config::load() {
                     Ok(config) => config,
-                    Err(e) => return self.error_report(&e),
+                    Err(e) => {
+                        self.routes = Some(flow);
+                        return self.error_report(&e);
+                    }
                 };
-                self.open_route_providers(&config);
+                let existing = name.as_deref().and_then(|n| config.routes.get(n).cloned());
+                if let (Some(name), Some(mut entry)) = (name, existing) {
+                    entry.purpose = flow.purpose.clone();
+                    match crate::config::set_route(&path, &name, &entry) {
+                        Ok(()) => {
+                            self.refresh_delegation_config();
+                            let config = Config::load().unwrap_or(config);
+                            self.route_note = Some(route_note(&config));
+                            self.notice(&format!("Purpose saved for `{name}`."));
+                            self.routes = Some(RouteFlow::of(&name, &entry));
+                            let edit = self.route_edit_picker(&name, &entry);
+                            self.picker = Some(edit);
+                        }
+                        Err(e) => {
+                            self.routes = Some(flow);
+                            self.error_from("/route", &e);
+                        }
+                    }
+                } else {
+                    self.routes = Some(flow);
+                    self.route_announce_purpose();
+                    self.open_route_providers(&config);
+                }
             }
             RouteAsk::Remove => {
                 let Some(name) = flow.name.clone() else {
@@ -228,6 +286,7 @@ impl App {
                     match crate::config::remove_route(&path, &name) {
                         Ok(()) => {
                             self.notice(&format!("Route `{name}` removed."));
+                            self.refresh_delegation_config();
                             if let Ok(config) = Config::load() {
                                 self.route_note = Some(route_note(&config));
                                 self.open_route_list(&config);
@@ -286,6 +345,7 @@ impl App {
                         added += 1;
                     }
                 }
+                self.refresh_delegation_config();
                 self.notice(&format!(
                     "Imported {added} old route{}; the old lines stay in the config untouched.",
                     if added == 1 { "" } else { "s" }
@@ -321,6 +381,8 @@ impl App {
                         next.off = !next.off;
                         match crate::config::set_route(&path, name, &next) {
                             Ok(()) => {
+                                self.refresh_delegation_config();
+                                let config = Config::load().unwrap_or(config);
                                 self.route_note = Some(route_note(&config));
                                 self.notice(&format!(
                                     "Route `{name}` is {} here and in every new session.",
@@ -377,6 +439,8 @@ impl App {
                 entry.effort = effort.clone();
                 match crate::config::set_route(&path, name, &entry) {
                     Ok(()) => {
+                        self.refresh_delegation_config();
+                        let config = Config::load().unwrap_or(config);
                         self.route_note = Some(route_note(&config));
                         self.notice(&format!(
                             "Route `{name}` uses {}.",
@@ -402,13 +466,30 @@ impl App {
     pub(super) fn route_models_chosen(&mut self, picker: &mut Picker, _ticked: Vec<String>) {
         self.route_sync_ticks(picker);
         picker.pop();
-        if let Ok(config) = Config::load() {
+        self.route_refresh_after_pop(picker);
+    }
+
+    pub(super) fn route_refresh_after_pop(&mut self, picker: &mut Picker) {
+        if self.routes.is_none() {
+            return;
+        }
+        if picker.title == "Route providers"
+            && let Ok(config) = Config::load()
+        {
             let options = self.route_provider_options(&config);
             picker.refresh(options);
         }
     }
 
     pub(super) fn route_sync_ticks(&mut self, picker: &Picker) {
+        let Some(kind) = picker.multi.as_ref() else {
+            return;
+        };
+        let target_is_fallbacks = match kind {
+            MultiFor::RouteFallbacks => true,
+            MultiFor::RouteModels => false,
+            MultiFor::CustomModels => return,
+        };
         let Some(flow) = self.routes.as_mut() else {
             return;
         };
@@ -424,10 +505,15 @@ impl App {
             .filter(|(alias, model)| model.provider == *provider && config.model_allowed(alias))
             .map(|(alias, _)| alias.clone())
             .collect();
-        flow.ticked.retain(|alias| !aliases.contains(alias));
+        let target = if target_is_fallbacks {
+            &mut flow.fallbacks
+        } else {
+            &mut flow.ticked
+        };
+        target.retain(|alias| !aliases.contains(alias));
         for &i in &picker.ticked {
             if let Some((alias, _, _)) = picker.options.get(i) {
-                flow.ticked.insert(alias.clone());
+                target.insert(alias.clone());
             }
         }
     }
@@ -443,6 +529,7 @@ impl App {
         let next = !model.public_only;
         match crate::config::set_model_public_only(&path, alias, next) {
             Ok(()) => {
+                self.refresh_delegation_config();
                 self.notice(&format!(
                     "`{alias}` is {} from the next worker: private data {} go there.",
                     if next {

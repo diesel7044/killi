@@ -148,7 +148,7 @@ impl ResolvedModel {
                     user_tokens: Some(room.user_tokens),
                     after_compact_tokens: Some(room.after_compact_tokens),
                     compact_at: cap,
-                    agent_compact_at: cap,
+                    agent_compact_at: cap.map(CompactAt::Tokens),
                 },
             );
         }

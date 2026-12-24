@@ -150,7 +150,7 @@ fn usage() -> ExitCode {
 fn render_hidden(url: &str, png: Option<&str>, timeout: f64) -> ExitCode {
     let (Ok(url), Ok(agent)) = (
         CString::new(url),
-        CString::new(concat!("killi/", env!("CARGO_PKG_VERSION"))),
+        CString::new(concat!("killi/", env!("KILLI_VERSION"))),
     ) else {
         return usage();
     };

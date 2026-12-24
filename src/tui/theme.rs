@@ -7,7 +7,7 @@ const FULL_ROWS: usize = 28;
 impl App {
     pub(super) fn theme_specimen_rows(&self, width: usize) -> Vec<String> {
         let name = text::skin_name();
-        let version = env!("CARGO_PKG_VERSION");
+        let version = env!("KILLI_VERSION");
         let mut rows = vec![title_rule(&format!("Theme preview · {name}"), width)];
         if self.height >= LOGO_ROWS && !banner::compact(width, true) {
             let room = width.saturating_sub(banner::LOGO_WIDTH + 11).max(20);

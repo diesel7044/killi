@@ -1542,7 +1542,7 @@ fn only_read_only_file_and_search_calls_form_parallel_groups() {
 fn an_inline_image_counts_as_its_reserve_not_its_base64() {
     let mut agent = idle_agent("compaction-image", Controls::default(), Rc::new(|_| {}));
     agent.settings = Rc::new(Settings {
-        compact_at: Some(10_000),
+        compact_at: Some(crate::config::CompactAt::Tokens(10_000)),
         ..Settings::default()
     });
     Rc::get_mut(&mut agent.client).unwrap().model.max_output = Some(1_000);
@@ -2011,6 +2011,40 @@ fn shortening_a_cjk_result_counts_omitted_characters() {
     );
 }
 
+#[test]
+fn short_results_are_kept_whole_after_the_step_budget_is_used_up() {
+    let mut agent = idle_agent("shorten-short", Controls::default(), Rc::new(|_| {}));
+    agent.step_output_tokens.set(30_000);
+    let cases = ["x".repeat(7_007), "y".repeat(100), "\u{5B57}".repeat(2_333)];
+    for (n, text) in cases.iter().enumerate() {
+        let id = format!("short-{n}");
+        let read = call(&format!("{{\"path\":\"{n}\"}}"));
+        agent
+            .finish_call(
+                &id,
+                &read,
+                tools::Output::ok(text.clone()),
+                Duration::ZERO,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            agent.messages.last().unwrap()["content"].as_str().unwrap(),
+            text.as_str()
+        );
+        assert_eq!(agent.shorten(text), *text);
+    }
+    let spilled = std::fs::read_dir(agent.ctx.spill_dir())
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(spilled, 0);
+    let long = "z".repeat(20_000);
+    let shortened = agent.shorten(&long);
+    assert!(shortened.starts_with(&"z".repeat(6_000)));
+    assert!(shortened.contains("characters omitted"));
+    assert!(shortened.ends_with(&"z".repeat(2_000)));
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn neutralizing_a_result_leaves_killis_own_reminders_alone() {
     let mut agent = idle_agent("reminder-variant", Controls::default(), Rc::new(|_| {}));
@@ -2180,7 +2214,7 @@ async fn a_failed_proactive_compaction_starts_the_next_count_from_zero() {
     let mut agent = idle_agent("compact-latch", Controls::default(), sink);
     agent.client = Rc::new(test_client_at("primary", &url));
     agent.settings = Rc::new(Settings {
-        compact_at: Some(10_000),
+        compact_at: Some(crate::config::CompactAt::Tokens(10_000)),
         ..Settings::default()
     });
     Rc::get_mut(&mut agent.client).unwrap().model.max_output = Some(1_000);
@@ -2223,7 +2257,7 @@ async fn a_failed_manual_compaction_leaves_proactive_compaction_due() {
     let mut agent = idle_agent("compact-manual-fail", Controls::default(), Rc::new(|_| {}));
     agent.client = Rc::new(test_client_at("primary", &url));
     agent.settings = Rc::new(Settings {
-        compact_at: Some(10_000),
+        compact_at: Some(crate::config::CompactAt::Tokens(10_000)),
         ..Settings::default()
     });
     Rc::get_mut(&mut agent.client).unwrap().model.max_output = Some(1_000);

@@ -111,7 +111,7 @@ async fn serve(stream: UnixStream, session: mpsc::UnboundedSender<Incoming>) -> 
     let envelope = match serde_json::from_str::<Envelope>(&line) {
         Ok(envelope) => envelope,
         Err(e) => {
-            let error = json!({"error": format!("killi {} doesn't understand this request: {e}", env!("CARGO_PKG_VERSION"))});
+            let error = json!({"error": format!("killi {} doesn't understand this request: {e}", env!("KILLI_VERSION"))});
             writer.write_all(format!("{error}\n").as_bytes()).await?;
             return Ok(());
         }

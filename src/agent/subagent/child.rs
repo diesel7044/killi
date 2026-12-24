@@ -174,7 +174,7 @@ impl Agent {
         } else {
             (0, 0)
         };
-        session.record(&json!({"type": "session", "id": session.id, "version": env!("CARGO_PKG_VERSION"), "model": client.model.alias, "context_window": client.model.context_window, "effort": client.model.thinking.label(), "route": kind, "tools": *tools}))?;
+        session.record(&json!({"type": "session", "id": session.id, "version": env!("KILLI_VERSION"), "model": client.model.alias, "context_window": client.model.context_window, "effort": client.model.thinking.label(), "route": kind, "tools": *tools}))?;
         session.record(&json!({"type": "compaction", "messages": *messages}))?;
         let mut agent = self.child_agent(
             client,

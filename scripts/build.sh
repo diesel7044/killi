@@ -9,22 +9,22 @@
 # just run. Everything is built under tmp/target. The Linux targets need the rustup
 # toolchain first in PATH (Homebrew's rust has no Linux targets), cargo-zigbuild and zig.
 # The home folder's name is kept out of the files (RUSTFLAGS).
-# The last step copies the files to OUT_DIR and moves the previous version there to the
-# Trash; when a build fails, OUT_DIR stays as it was.
+# The last step copies the files to OUT_DIR and moves the previous versions to tmp/left/;
+# when a build fails, OUT_DIR stays as it was.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 out=${1:-$root}
 one_build=${ONE_BUILD:-$HOME/Documents/agent-tools/scripts/one-build.sh}
-trash=${TRASH:-$HOME/Documents/mac-file-tools/scripts/to-trash.py}
 rustup_bin=${RUSTUP_HOME:-$HOME/.rustup}/toolchains/stable-aarch64-apple-darwin/bin
 limit=${BUILD_SECONDS:-2400}
 
 mkdir -p "$out"
 
 cd "$root"
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-[ -n "$version" ] || { echo "no version in Cargo.toml" >&2; exit 1; }
+cargo_version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+[ -n "$cargo_version" ] || { echo "no version in Cargo.toml" >&2; exit 1; }
+version=${cargo_version//+/.}
 printf 'Building killi %s\n' "$version"
 
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/home"
@@ -60,25 +60,35 @@ esac
 actual=$("$mac" --version)
 [ "$actual" = "killi $version" ] || { echo "version mismatch: $actual" >&2; exit 1; }
 
-# Put the new files in place and move the previous versions there to the Trash.
+# Put the new files in place and move the previous versions to tmp/left/.
+left=$root/tmp/left
+mkdir -p "$left"
+move_left() {
+    local src=$1 base dest n=1
+    base=$(basename "$src")
+    dest=$left/$base
+    while [ -e "$dest" ]; do
+        dest=$left/$base.$n
+        n=$((n + 1))
+    done
+    mv "$src" "$dest"
+}
 put() {
     local bin=$1 name=$2
-    if [ -e "$out/$name" ] && ! cmp -s "$bin" "$out/$name" && [ -x "$trash" ]; then
-        python3 "$trash" "$out/$name" >/dev/null
-    fi
+    [ -e "$out/$name" ] && move_left "$out/$name"
     install -m 755 "$bin" "$out/$name"
 }
 put "$mac" "killi-$version-macos-arm64"
 put "$linux_x64" "killi-$version-linux-x86_64"
 put "$linux_arm" "killi-$version-linux-arm64"
 
-# Old versions of the same three files in OUT_DIR go to the Trash.
+# Old versions of the same three files in OUT_DIR go to tmp/left/.
 for old in "$out"/killi-*-macos-arm64 "$out"/killi-*-linux-x86_64 "$out"/killi-*-linux-arm64; do
     [ -e "$old" ] || continue
     case "$(basename "$old")" in
         "killi-$version-macos-arm64"|"killi-$version-linux-x86_64"|"killi-$version-linux-arm64") continue ;;
     esac
-    [ -x "$trash" ] && python3 "$trash" "$old" >/dev/null
+    move_left "$old"
 done
 
 printf 'Done:\n'

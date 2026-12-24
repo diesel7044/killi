@@ -97,6 +97,7 @@ impl App {
     }
 
     pub(in crate::tui) fn search_question(&mut self, text: &str, options: Vec<String>) {
+        self.picker = None;
         self.begin(Kind::Note);
         self.emit(Line::Words(
             format!("{BOLD}{FIN}?{RESET} {BOLD}{text}{RESET}"),

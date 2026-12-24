@@ -48,6 +48,7 @@ impl App {
             key_menu_rows: std::collections::BTreeMap::new(),
             routes: None,
             route_note: None,
+            delegation: None,
             custom: None,
             searxng: None,
             skydive: None,
@@ -176,7 +177,7 @@ impl App {
         let tall = self.height >= banner::COMPACT_ROWS;
         let highlight = self.banner_highlight;
         let block = Line::block(move |width| {
-            let version = env!("CARGO_PKG_VERSION");
+            let version = env!("KILLI_VERSION");
             if banner::compact(width, tall) {
                 return vec![fit(
                     &banner::wordmark(version, highlight.map(|at| at.elapsed())),

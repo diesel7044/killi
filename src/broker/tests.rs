@@ -10,7 +10,26 @@ fn the_brokers_socket_lives_in_a_private_versioned_folder() {
         .file_name()
         .unwrap()
         .to_string_lossy();
-    assert!(dir.contains(env!("CARGO_PKG_VERSION")), "{dir}");
+    assert!(dir.contains(env!("KILLI_VERSION")), "{dir}");
+}
+
+#[test]
+fn the_parent_hands_the_socket_to_the_broker_child() {
+    let given = std::env::temp_dir().join(format!("killi-broker-arg-{}", std::process::id()));
+    let args: Vec<String> = broker_command(&given)
+        .unwrap()
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        args,
+        [
+            "mcp-serve".to_string(),
+            given.to_string_lossy().into_owned()
+        ]
+    );
+    assert_eq!(socket_from_args(&args[1..]), given);
+    assert_eq!(socket_from_args(&[]), socket_path());
 }
 
 #[test]

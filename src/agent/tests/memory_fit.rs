@@ -117,7 +117,7 @@ async fn a_larger_success_raises_the_fit_but_a_smaller_one_does_not() {
     client.model.context_window = Some(204_800);
     client.model.room = Some(test_room());
     agent.client = Rc::new(client);
-    Rc::make_mut(&mut agent.settings).compact_at = Some(0);
+    Rc::make_mut(&mut agent.settings).compact_at = Some(crate::config::CompactAt::Tokens(0));
     crate::config::learned::remember_fit("primary", None, 100_000);
 
     agent.run("hello", &[]).await.unwrap();

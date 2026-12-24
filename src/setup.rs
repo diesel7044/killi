@@ -49,5 +49,11 @@ pub struct Setup {
     defer_key: bool,
 }
 
+impl Setup {
+    pub fn delegation(&self) -> Rc<Delegation> {
+        self.delegation.clone()
+    }
+}
+
 #[cfg(test)]
 mod tests;

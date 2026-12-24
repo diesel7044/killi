@@ -291,7 +291,7 @@ fn resume_says_which_killi_version_started_the_session() {
         notices
             .borrow()
             .iter()
-            .any(|n| n.contains("0.3.0") && n.contains(env!("CARGO_PKG_VERSION")))
+            .any(|n| n.contains("0.3.0") && n.contains(env!("KILLI_VERSION")))
     );
     drop(agent);
 
@@ -303,7 +303,7 @@ fn resume_says_which_killi_version_started_the_session() {
         }
     });
     write([
-        json!({"type": "session", "id": "1-1", "version": env!("CARGO_PKG_VERSION"), "model": "test"}),
+        json!({"type": "session", "id": "1-1", "version": env!("KILLI_VERSION"), "model": "test"}),
         json!({"type": "message", "message": {"role": "system", "content": "sys"}}),
         json!({"type": "message", "message": {"role": "user", "content": "hi"}}),
     ]);
@@ -354,7 +354,7 @@ async fn a_resumed_compacted_session_keeps_its_floor_and_does_not_compact_again(
         report,
         Vec::new(),
         Settings {
-            compact_at: Some(10_000),
+            compact_at: Some(crate::config::CompactAt::Tokens(10_000)),
             ..Settings::default()
         },
         Controls::default(),

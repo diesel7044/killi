@@ -104,6 +104,7 @@ pub(super) fn test_app() -> App {
         key_menu_rows: std::collections::BTreeMap::new(),
         routes: None,
         route_note: None,
+        delegation: None,
         custom: None,
         searxng: None,
         skydive: None,

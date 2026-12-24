@@ -6,7 +6,9 @@ pub(super) fn table_spans(text: &str) -> Vec<(String, Range<usize>)> {
     for (n, line) in text.lines().enumerate() {
         let mut rest = line;
         if let Some(delim) = open {
-            let Some(at) = rest.find(delim) else { continue };
+            let Some(at) = rest.find(delim) else {
+                continue;
+            };
             rest = &rest[at + delim.len()..];
         } else if let Some(name) = header_name(line) {
             spans.push((name, n..n));
@@ -125,4 +127,116 @@ pub(super) fn array_header_name(line: &str) -> Option<String> {
 
 pub(super) fn is_header(line: &str) -> bool {
     header_name(line).is_some()
+}
+
+pub(super) fn comment_start(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if let Some(q) = quote {
+            if q == b'"' && c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+        } else {
+            match c {
+                b'"' | b'\'' => quote = Some(c),
+                b'#' => return Some(i),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(super) fn statement_end(lines: &[&str], start: usize) -> usize {
+    let mut buf = String::new();
+    for (i, line) in lines.iter().enumerate().skip(start) {
+        if i > start {
+            if is_header(line) {
+                return i;
+            }
+            buf.push('\n');
+        }
+        buf.push_str(line);
+        if toml::from_str::<toml::Table>(&buf).is_ok() {
+            return i + 1;
+        }
+    }
+    lines.len()
+}
+
+pub(super) fn key_path_parts(table: Option<&str>, line: &str) -> Option<Vec<String>> {
+    let line = line.trim_start();
+    if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+        return None;
+    }
+    let (key, _) = line.split_once('=')?;
+    let key = key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let mut parts = match table {
+        Some(table) => split_path(table),
+        None => Vec::new(),
+    };
+    parts.extend(split_path(key));
+    (!parts.is_empty()).then_some(parts)
+}
+
+pub(super) fn split_path(name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let chars: Vec<char> = name.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else {
+                cur.push(c);
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '"' | '\'' => {
+                quote = Some(c);
+                i += 1;
+            }
+            '.' => {
+                let part = cur.trim().to_string();
+                if !part.is_empty() {
+                    out.push(part);
+                }
+                cur.clear();
+                i += 1;
+            }
+            _ => {
+                cur.push(c);
+                i += 1;
+            }
+        }
+    }
+    let part = cur.trim().to_string();
+    if !part.is_empty() {
+        out.push(part);
+    }
+    out
+}
+
+pub(super) fn path_belongs_to_route(parts: &[String], route: &str) -> bool {
+    parts.len() >= 2 && parts[0] == "routes" && parts[1] == route
+}
+
+pub(super) fn path_is_delegation_agent(parts: &[String], route: &str) -> bool {
+    parts.len() >= 3 && parts[0] == "delegation" && parts[1] == "agents" && parts[2] == route
 }

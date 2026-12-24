@@ -2,7 +2,7 @@
 # Installs a finished killi file from this repository's root: /opt/homebrew/libexec on a
 # Mac, ~/.local/bin elsewhere.
 #   scripts/install.sh                       # the file for this machine's system
-#   scripts/install.sh killi-0.13.0-linux-x86_64
+#   scripts/install.sh killi-0.15.3.1-linux-x86_64
 # On a Mac: killi-<version>-macos-arm64. On a Linux server: killi-<version>-linux-x86_64
 # or killi-<version>-linux-arm64.
 set -eu

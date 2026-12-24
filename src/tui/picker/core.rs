@@ -82,7 +82,11 @@ impl Picker {
             .map(|(i, _)| i)
             .collect();
         self.filter(query);
-        self.selected = self.selected.min(selected);
+        if self.shown.is_empty() {
+            self.selected = 0;
+        } else {
+            self.selected = selected.min(self.shown.len() - 1);
+        }
     }
 
     pub(in crate::tui) fn filter(&mut self, query: String) {
@@ -190,6 +194,7 @@ impl App {
                 let mut picker = self.picker.take().expect("picker is open");
                 self.route_sync_ticks(&picker);
                 if picker.pop() {
+                    self.route_refresh_after_pop(&mut picker);
                     self.picker = Some(picker);
                     return Idle::Continue;
                 }
@@ -206,6 +211,7 @@ impl App {
                 let mut picker = self.picker.take().expect("picker is open");
                 self.route_sync_ticks(&picker);
                 if picker.pop() {
+                    self.route_refresh_after_pop(&mut picker);
                     self.picker = Some(picker);
                     return Idle::Continue;
                 }
@@ -306,6 +312,7 @@ impl App {
                         let mut picker = self.picker.take().expect("picker is open");
                         self.route_sync_ticks(&picker);
                         if picker.pop() {
+                            self.route_refresh_after_pop(&mut picker);
                             self.picker = Some(picker);
                         } else {
                             self.routes = None;

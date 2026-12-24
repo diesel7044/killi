@@ -16,7 +16,7 @@ pub(super) enum CompactMode {
 const MAX_FAILED_SUMMARIES: u32 = 3;
 
 impl Agent {
-    fn effective_room(&self) -> Room {
+    pub(super) fn effective_room(&self) -> Room {
         let mut room = self.client.model.room.unwrap_or_else(|| {
             let window = self
                 .client
@@ -36,7 +36,12 @@ impl Agent {
                 },
             )
         });
-        if let Some(cap) = self.settings.compact_at.filter(|n| *n > 0) {
+        if let Some(cap) = self
+            .settings
+            .compact_at
+            .map(|at| at.tokens(self.client.model.context_window))
+            .filter(|cap| *cap > 0)
+        {
             room.compact_at = room.compact_at.min(cap);
         }
         room.after_compact_tokens = room.after_compact_tokens.min(room.compact_at / 4 * 3);
@@ -66,7 +71,12 @@ impl Agent {
     }
 
     pub(super) fn compaction_due(&self) -> bool {
-        if self.auto_compaction_stopped || self.settings.compact_at == Some(0) {
+        if self.auto_compaction_stopped
+            || self
+                .settings
+                .compact_at
+                .is_some_and(|at| at.tokens(self.client.model.context_window) == 0)
+        {
             return false;
         }
         let compact_at = self.effective_room().compact_at;

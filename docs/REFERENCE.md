@@ -4,7 +4,7 @@ Moved here from the root README.md on 2026-12-22. The short README.md in the roo
 
 ## This fork
 
-This is killi 0.15.1 with our changes on top. Everything upstream ships is kept, and where we
+This is killi 0.15.3 with our changes on top. Everything upstream ships is kept, and where we
 and upstream had something alike there is one thing, in upstream's shape, with our ability
 joined into it.
 
@@ -36,7 +36,7 @@ joined into it.
 - Swarm's on/off switch is gone: delegation is always on (`/swarm <task>` and
   `/swarm parallel <n>` stay).
 - No automatic update check, and `killi update` installs nothing, since upstream's binary would
-  replace ours. Our build is `0.15.1+fork.1`: a version with a `+` is our own.
+  replace ours. Our build is `0.15.3.1`.
 - Configs and session logs of both versions still load.
 
 ```toml
@@ -147,8 +147,9 @@ How these were measured: [Size and memory](#size-and-memory) · [Capability test
 
 ## Install
 
-Build it from the source as README.md says. `killi update` installs nothing: this is our own build
-(`0.15.1+fork.1`), and upstream's binary would replace it. On Linux, three optional tools complete the picture:
+Build it from the source as README.md says. `killi update` installs nothing.
+
+On Linux, three optional tools complete the picture:
 `wl-copy`/`wl-paste` (Wayland) or `xclip`/`xsel` (X11) for clipboard copy and image paste,
 ImageMagick (`convert`/`magick`) or `ffmpeg` for shrinking large images before they are
 sent, and a Chrome-family browser on `PATH` for pages that need JavaScript. Without them killi
@@ -373,6 +374,25 @@ capabilities = ["image_in", "thinking", "tool_use"]
 provider = "minimax"
 model = "MiniMax-M3.1-Flash"
 ```
+
+Routes (`/route`, `[routes.<name>]` in the config) name which models a worker may use and what
+each route is for. To give a route the same model on another account as fallback, put the two
+aliases on two providers in `models` or `spare`, or pin different keys of one provider with `#1`
+and `#2`. Every entry is tried in order, also when several name the same model: neighbours still
+take turns at being first, a failing pinned entry rests only that key's entry, and a 404 or 410
+(the model is not on that account) goes on to the next entry. With `opencode-go` and `anthropic`
+both serving `claude-sonnet-5-5`:
+
+```toml
+[routes.review]
+purpose = "independent review of a change"
+models = ["opencode-go/claude-sonnet-5-5"]
+spare = ["anthropic/claude-sonnet-5-5", "opencode-go/claude-sonnet-5-5#2"]
+```
+
+A change in `/route` reaches the running session's next worker, also during a turn; removing a
+route takes out its table and any old `[delegation.agents.<name>]` entry of the same name, so the
+list does not offer to import it again.
 
 Each model's capabilities resolve from defaults, then `catalog_capabilities` (the provider
 metadata sync), then `capabilities` (your override). A legacy array such as

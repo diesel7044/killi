@@ -172,7 +172,7 @@ impl Server {
         let params = json!({
             "protocolVersion": crate::mcp::PROTOCOL_VERSION,
             "capabilities": {},
-            "clientInfo": {"name": "killi", "version": env!("CARGO_PKG_VERSION")},
+            "clientInfo": {"name": "killi", "version": env!("KILLI_VERSION")},
         });
         let (tx, rx) = oneshot::channel();
         let id = server

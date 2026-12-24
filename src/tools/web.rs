@@ -58,7 +58,7 @@ const MIN_READABLE: usize = 200;
 
 const USER_AGENT: &str = concat!(
     "Mozilla/5.0 (compatible; killi/",
-    env!("CARGO_PKG_VERSION"),
+    env!("KILLI_VERSION"),
     "; +https://github.com/timwuhaotian/killi)"
 );
 const ACCEPT: &str = "text/markdown, text/html;q=0.9, */*;q=0.5";

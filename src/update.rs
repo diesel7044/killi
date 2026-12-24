@@ -65,7 +65,7 @@ pub async fn update() -> Result<()> {
     if own_build() {
         println!(
             "killi {} is our own build; there is nothing to update.",
-            env!("CARGO_PKG_VERSION")
+            env!("KILLI_VERSION")
         );
         return Ok(());
     }
@@ -83,7 +83,7 @@ async fn run(status: &mut Status) -> Result<()> {
     let (version, sha256) = status
         .during("checking", "for updates", latest(&http, &base))
         .await?;
-    let current = env!("CARGO_PKG_VERSION");
+    let current = env!("KILLI_VERSION");
     if parse(&version) <= parse(current) {
         status.finish(&format!("killi {current} is up to date."));
         return Ok(());
@@ -168,11 +168,19 @@ pub async fn check() -> Result<Option<Release>> {
     if own_build() {
         return Ok(None);
     }
-    check_at(&http_client()?, &releases_url(), env!("CARGO_PKG_VERSION")).await
+    check_at(&http_client()?, &releases_url(), env!("KILLI_VERSION")).await
 }
 
 pub(crate) fn own_build() -> bool {
-    env!("CARGO_PKG_VERSION").contains('+')
+    own_version(env!("KILLI_VERSION"))
+}
+
+fn own_version(version: &str) -> bool {
+    version
+        .split(['.', '+'])
+        .filter(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        .count()
+        == 4
 }
 
 async fn check_at(http: &reqwest::Client, base: &str, current: &str) -> Result<Option<Release>> {
@@ -406,10 +414,7 @@ fn check_version(staging: &std::path::Path, expected: &str) -> Result<()> {
 
 fn parse(version: &str) -> Vec<u64> {
     version
-        .split('+')
-        .next()
-        .unwrap_or(version)
-        .split('.')
+        .split(['.', '+'])
         .map(|part| part.parse().unwrap_or(0))
         .collect()
 }

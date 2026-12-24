@@ -84,6 +84,9 @@ impl Agent {
         let cap = self.result_cap();
         let head_limit = 6_000_usize.min(cap.saturating_mul(3) / 4).max(512);
         let tail_limit = 2_000_usize.min(cap.saturating_mul(1) / 4).max(256);
+        if text.len() <= head_limit + tail_limit {
+            return text.to_string();
+        }
         let head = truncate(text, head_limit);
         let mut tail_start = text.len().saturating_sub(tail_limit);
         while !text.is_char_boundary(tail_start) {

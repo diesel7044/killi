@@ -2,7 +2,7 @@
 
 killi is a small terminal coding agent in Rust: one native binary that reads and writes code in your project, runs commands, and talks to any OpenAI-, Anthropic- or Responses-compatible model. It also has subagents and swarms, plan mode, MCP servers, skills, hooks, undo, Pair mode, an advisor, goals and Skydive voice control on Mac.
 
-This copy is [killi](https://github.com/timwuhaotian/killi) 0.15.1 with our changes on top, and with no hard-coded limits: every limit and timeout is a key in the `[limits]` table of `~/.killi/config.toml`, and a missing key or 0 means no limit. Our build is `0.15.1+fork.1`: a version with a `+` is our own, so it never checks for updates and `killi update` installs nothing.
+This copy is [killi](https://github.com/timwuhaotian/killi) 0.15.3 with our changes on top, and with no hard-coded limits: every limit and timeout is a key in the `[limits]` table of `~/.killi/config.toml`, and a missing key or 0 means no limit. Our build is `0.15.3.1`, so it never checks for updates and `killi update` installs nothing.
 
 ## What it does
 

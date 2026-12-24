@@ -107,8 +107,10 @@ A model is named `<provider>/<model>`, picked with `-m`, `/model` or `default_mo
   Compaction starts when one full step of thinking plus reply no longer fits. The full text of
   earlier messages stays in the session log; the `recall` tool reads any of them back by its
   number (`{"message": N}`, optional `"around"` for neighbours).
-- `[agent]`: `compact_at` (compact once a request passes this many input tokens; unset: 60%
-  of the model's `max_context_size`, or 256000 when the window is unknown), `plan_allow = ["make -n"]` (extra command prefixes bash may run in plan mode),
+- `[agent]`: `compact_at` (an upper bound on when to compact: a token count, e.g. `300000`,
+  or a share of the model's context window already used, as a string, e.g. `"80%"`, capped at
+  85% of the window; `0` / `"0%"` disables proactive compaction; unset lets each model's room
+  decide), `plan_allow = ["make -n"]` (extra command prefixes bash may run in plan mode),
   `plan_mode` (start interactive sessions in plan mode; Shift+Tab and `/plan` save it),
   `notify_after` (seconds a turn takes before a desktop notification, default 10),
   `notify` (false turns every notification, bell and terminal status report off),
@@ -126,9 +128,14 @@ A model is named `<provider>/<model>`, picked with `-m`, `/model` or `default_mo
   `max_turn_seconds`, `max_turn_tokens`, `max_turn_requests` and `max_turn_subagents` (shared limits for the root turn and its subagents; unset or `0` leaves that dimension unlimited).
   Delegation is always on; there is no switch for it.
 - `[routes.<name>]`: a route for worker models, with `purpose` (what the main model reads when
-  choosing it), `models` (an ordered list of aliases), optional `spare`, `effort` and `off`.
-  `/route` (also `/routes` and `/agents`) lists routes, creates and edits them, and imports
-  models from old `[delegation.agents.*]` entries, which still load and are ignored.
+  choosing it), `models` (an ordered list of aliases), optional `spare` (one alias or a list,
+  tried after `models`; all entries are tried in order, also the same model on another provider
+  or pinned to another key with `#N`), `effort` and `off`. `/route` (also `/routes` and `/agents`)
+  lists routes, creates and edits them, and imports models from old `[delegation.agents.*]`
+  entries, which still load and are ignored. Removing a route takes out its table and any old
+  `[delegation.agents.NAME]` entry of the same name, so it is not offered to import again; other
+  old entries stay. Changes made in the menu reach the running session's next worker at once,
+  also during a turn; a hand edit takes `/reload`.
 - `[skills] dirs = ["~/other/skills"]`: skill folders used instead of `~/.agents/skills`;
   the project's own folders are always read.
 - `[[hooks.<Event>]]` with `matcher` (a regex over tool names; none matches every tool),
@@ -217,6 +224,7 @@ effect:
   session and every new one; a hand edit takes `/reload` or a session started afterwards.
 - `[providers]`, `[models]`, `[thinking]`, `[compaction]`, `[routes]`, `backup_model`, `advisor_model`: `/reload`,
   then `/model`, `/route` or `/effort` picks them up; sessions started afterwards too.
+  Changes made in `/route` need no `/reload` and reach the next worker at once.
   `advisor_orchestrate`: `/reload`.
 - `[search]`: `/web-search-config` sets and applies it at once, in this session and new ones;
   a hand edit takes the next killi start (`/exit`, then `killi -c` continues this session).

@@ -104,7 +104,7 @@ impl Agent {
         let messages = Rc::new(vec![self.messages[0].clone()]);
         let ctx = Rc::new(self.ctx.detached());
         ctx.images.set(client.model.capabilities.image_in);
-        session.record(&json!({"type": "session", "id": session.id, "version": env!("CARGO_PKG_VERSION"), "model": client.model.alias, "context_window": client.model.context_window, "effort": client.model.thinking.label(), "tools": *tools}))?;
+        session.record(&json!({"type": "session", "id": session.id, "version": env!("KILLI_VERSION"), "model": client.model.alias, "context_window": client.model.context_window, "effort": client.model.thinking.label(), "tools": *tools}))?;
         session.record(&json!({"type": "compaction", "messages": *messages}))?;
         let mut agent = Agent {
             client: Rc::new(client),

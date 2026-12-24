@@ -441,7 +441,7 @@ async fn run_child(index: usize, job: Job, parent: Rc<tools::Context>) -> ChildD
                 } else {
                     format!("timed out after {limit:?}")
                 };
-                let alias = agent.client.model.alias.clone();
+                let alias = agent.client.model.alias_with_key();
                 agent.delegation.mark_failed(&alias, 60);
                 tried.push(format!("{alias}: {why}"));
                 limit_failure = None;
@@ -452,7 +452,7 @@ async fn run_child(index: usize, job: Job, parent: Rc<tools::Context>) -> ChildD
             }
             Some(Err(e)) => {
                 if let Some(rest) = provider_fallback(&e) {
-                    let alias = agent.client.model.alias.clone();
+                    let alias = agent.client.model.alias_with_key();
                     agent.delegation.mark_failed(&alias, rest);
                     tried.push(format!("{alias}: {}", short_line(&format!("{e:#}"))));
                     limit_failure = provider_limit(&e);
@@ -465,9 +465,9 @@ async fn run_child(index: usize, job: Job, parent: Rc<tools::Context>) -> ChildD
         if let Some(next) = fallbacks.get(tried.len() - 1) {
             agent.note_for_next_prompt(format!(
                 "The worker on {} was stopped ({}); this task now runs once on the next model of the route ({}).",
-                agent.client.model.alias,
+                agent.client.model.alias_with_key(),
                 tried.last().map(String::as_str).unwrap_or_default(),
-                next.model.alias
+                next.model.alias_with_key()
             ));
         }
     }

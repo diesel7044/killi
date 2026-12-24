@@ -36,6 +36,7 @@ impl Setup {
             .persistent_minutes
             .unwrap_or(crate::config::DEFAULT_PERSISTENT_MINUTES);
         self.settings.global_max_subagents = config.agent.global_max_subagents.unwrap_or(0);
+        self.delegation.set_config(config.clone());
         self.config = config;
         Ok(())
     }
@@ -56,6 +57,7 @@ impl Setup {
             .persistent_minutes
             .unwrap_or(crate::config::DEFAULT_PERSISTENT_MINUTES);
         self.settings.global_max_subagents = config.agent.global_max_subagents.unwrap_or(0);
+        self.delegation.set_config(config.clone());
         self.config = config;
     }
 

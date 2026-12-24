@@ -217,10 +217,21 @@ fn versions_compare_numerically() {
 }
 
 #[test]
-fn build_metadata_is_ignored_when_comparing_versions() {
-    assert_eq!(super::parse("0.14.1+fork.1"), super::parse("0.14.1"));
-    assert!(super::parse("0.14.1+fork.1") <= super::parse("0.14.1"));
-    assert!(super::parse("0.15.0") > super::parse("0.14.1+fork.1"));
+fn four_part_versions_compare_numerically() {
+    assert!(super::parse("0.15.4") > super::parse("0.15.3.1"));
+    assert!(super::parse("0.15.3") <= super::parse("0.15.3.1"));
+    assert!(super::parse("0.15.3") < super::parse("0.15.3.1"));
+    assert_eq!(super::parse("0.15.3+1"), super::parse("0.15.3.1"));
+    assert!(super::parse("0.15.1.2") > super::parse("0.15.1.1"));
+}
+
+#[test]
+fn own_build_has_four_numeric_parts() {
+    assert!(super::own_version(env!("KILLI_VERSION")));
+    assert!(super::own_version("0.15.3.1"));
+    assert!(super::own_version("0.15.3+1"));
+    assert!(!super::own_version("0.15.4"));
+    assert!(!super::own_version("0.15.3"));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -228,6 +239,48 @@ async fn our_own_build_is_never_checked_or_updated() {
     assert!(super::own_build());
     assert!(super::check().await.unwrap().is_none());
     super::update().await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_four_part_current_version_gets_only_newer_notes() {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/main/releases", listener.local_addr().unwrap());
+    let changelog = "# Changelog\n\n## 0.15.4 - 2026-12-24\n\n- Authors.\n\n## 0.15.3 - 2026-12-23\n\n- Older.\n";
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_head(&mut socket).await;
+            let response = if request.starts_with("GET /main/releases/latest.toml ") {
+                respond("200 OK", "version = \"0.15.4\"\nsha256 = \"abc\"\n")
+            } else if request.starts_with("GET /main/CHANGELOG.md ") {
+                respond("200 OK", changelog)
+            } else {
+                respond("404 Not Found", "")
+            };
+            let _ = socket.write_all(response.as_bytes()).await;
+        }
+    });
+    let http = super::http_client().unwrap();
+    let release = super::check_at(&http, &base, "0.15.3.1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(release.version, "0.15.4");
+    assert_eq!(
+        release.notes,
+        vec![super::notes::Section {
+            heading: "0.15.4 - 2026-12-24".into(),
+            body: "- Authors.".into(),
+        }]
+    );
+    assert!(
+        super::check_at(&http, &base, "0.15.4")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

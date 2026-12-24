@@ -12,6 +12,8 @@ fn main() {
     println!("cargo::rerun-if-changed=native/panel.m");
     println!("cargo::rerun-if-changed=native/Info.plist");
     println!("cargo::rerun-if-changed=native/webpage.m");
+    let killi_version = env::var("CARGO_PKG_VERSION").unwrap().replace('+', ".");
+    println!("cargo::rustc-env=KILLI_VERSION={killi_version}");
     if env::var("CARGO_CFG_TARGET_OS").unwrap() != "macos" {
         return;
     }

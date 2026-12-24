@@ -2,10 +2,31 @@
 
 Notable changes to killi, newest first. The versions below match `Cargo.toml`.
 
+## 0.15.3.1 (2026-12-24)
+
+- Moved onto upstream 0.15.3: their 0.15.2 and 0.15.3 changes are taken in (`/skydive` switches to typed instructions when the microphone or speech recognition fails; `[agent] compact_at` also accepts a percentage of the context window such as `"80%"`, capped at 85%, with `0` / `"0%"` disabling proactive compaction), with our room-based compaction and everything else of ours on top. The version number is now the authors' number plus our own fourth number: 0.15.3.1 (`Cargo.toml` holds `0.15.3+1`).
+
+## 0.15.1+fork.2 (2026-12-23)
+
+- `/route`: Remove and Purpose work when killi is idle. Their questions took no keys, because the open menu got them first. The same fault is gone from adding and renaming a provider's key. Esc on such a question goes back to the menu and changes nothing.
+- A removed route stays removed: its table is taken out however it is written (also with values over several lines), together with an old `[delegation.agents.NAME]` entry of the same name, so the list does not offer to import it again. Other old entries stay untouched; comments and other tables stay as they are.
+- Changing the purpose of an existing route saves at once and is not cut off. Ticking fallbacks changes the fallbacks, not the models. The provider list shows current counts; the cursor stays on its row after a change. Aliases pinned to one key (`provider/model#2`) survive a save.
+- A change in the `/route` menu reaches the running session: the next worker, also during a turn, already uses it.
+- Fallbacks: all entries of a route are tried one after another, also when several are the same model on other providers (accounts) or pinned to other keys (`provider/model#1`, `provider/model#2`). Before, of neighbouring entries of one model only one was tried. Neighbours still take turns at being first. A failure of a pinned entry rests only that key's entry. A model that is not there on one account (404, 410) goes on to the next entry too.
+- killi no longer crashes on a short tool result after the results of one step passed 25,000 tokens; our own limit from 0.12.6 on cut a text that was shorter than the pieces to keep.
+
 ## 0.15.1+fork.1 (2026-12-23)
 
 - Moved onto upstream 0.15.1: their functions as they wrote them (`/skydive` instead of `/computer-use`, the new banner, the advisor's fix), ours on top. The advisor's fix goes through our model resolver and routes.
 - A worker whose model fails (quota used up, no access, server error, silence, timeout) goes on with the next fallback of its route, all of them in order; the reset time a provider names ("resets in 14d 23h") is read, and the model is not asked again before it, but at most for six hours, so an account that was topped up comes back by itself. Listing the sessions no longer deletes the file that remembers it.
+
+## Upstream 0.15.3 — 2026-12-25
+
+- `[agent] compact_at` accepts a percentage of the model's context window as a string, e.g. `compact_at = "80%"` (context already used; the output reserve still counts before the trigger), alongside the existing token count. The default is now 70% of the window instead of 60%; a percentage is capped at 85%, falls back to 256000 tokens when the window is unknown, and `"0%"` disables proactive compaction.
+
+## Upstream 0.15.2 — 2026-12-24
+
+- `/skydive` no longer closes with an error when the microphone is missing, denied or fails to start (or speech recognition is unavailable or keeps failing): the panel switches to a text field and typed instructions reach the agent the same way speech does, with Skydive app control staying enabled until the panel closes.
 
 ## Upstream 0.15.1 - 2026-12-23
 

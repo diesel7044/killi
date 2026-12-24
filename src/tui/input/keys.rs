@@ -159,16 +159,6 @@ impl App {
             }
             KeyCode::Esc => {
                 let asking = self.asking.take().expect("a question is open");
-                if asking.internal {
-                    self.search = None;
-                    self.image = None;
-                    self.provider = None;
-                    self.routes = None;
-                    self.picker = None;
-                } else {
-                    report(TermState::Working, "");
-                }
-
                 let note = std::mem::take(&mut self.ask_corrections);
                 for line in &note {
                     self.commit(format!("  {FIN}↳{RESET} {line}"));
@@ -176,7 +166,21 @@ impl App {
                 self.ask_past.clear();
                 self.ask_view = None;
                 asking.question.dismiss(&note);
-                self.commit(format!("{DIM}  (dismissed){RESET}"));
+                if asking.internal {
+                    if self.routes.is_some() {
+                        self.route_question_dismissed();
+                    } else {
+                        self.search = None;
+                        self.image = None;
+                        self.provider = None;
+                        self.routes = None;
+                        self.picker = None;
+                        self.commit(format!("{DIM}  (dismissed){RESET}"));
+                    }
+                } else {
+                    report(TermState::Working, "");
+                    self.commit(format!("{DIM}  (dismissed){RESET}"));
+                }
             }
             KeyCode::Char('c')
                 if key.modifiers.contains(KeyModifiers::CONTROL) && !self.editor.is_empty() =>

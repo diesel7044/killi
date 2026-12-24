@@ -75,7 +75,7 @@ impl App {
             release_rows(&version, &notes, width)
         }));
         self.commit(String::new());
-        let current = env!("CARGO_PKG_VERSION");
+        let current = env!("KILLI_VERSION");
         self.picker = Some(Picker::new(
             format!("Update killi {current} → {}?", release.version),
             vec![
@@ -102,7 +102,7 @@ impl App {
         if !install {
             self.notice(&format!(
                 "Staying on killi {}; `killi update` installs {} any time.",
-                env!("CARGO_PKG_VERSION"),
+                env!("KILLI_VERSION"),
                 release.version
             ));
             self.updates.declined = Some(release.version);
@@ -133,7 +133,7 @@ impl App {
                 self.begin(Kind::Note);
                 self.commit(format!(
                     "{LAGOON}✓{RESET} Installed killi {version}. This session stays on {}; /exit and `killi -c` continue it on {version}.",
-                    env!("CARGO_PKG_VERSION")
+                    env!("KILLI_VERSION")
                 ));
             }
             Err(e) => {
@@ -145,7 +145,7 @@ impl App {
 }
 
 pub(super) fn release_rows(version: &str, notes: &[Section], width: usize) -> Vec<String> {
-    let current = env!("CARGO_PKG_VERSION");
+    let current = env!("KILLI_VERSION");
     let mut rows = wrap_words(
         &format!(
             "{BOLD}{LAGOON}killi {version}{RESET}{BOLD} is out{RESET} {DIM}· this is {current}{RESET}"

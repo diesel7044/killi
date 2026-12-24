@@ -491,6 +491,9 @@ pub(super) fn provider_fallback(error: &anyhow::Error) -> Option<u64> {
         return None;
     }
     let provider = error.downcast_ref::<ProviderError>()?;
+    if matches!(provider.status, Some(404 | 410)) {
+        return Some(60);
+    }
     if matches!(
         provider.kind,
         ErrorKind::Overflow | ErrorKind::Media | ErrorKind::Refused | ErrorKind::Invalid

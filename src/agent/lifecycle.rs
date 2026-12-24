@@ -46,7 +46,7 @@ impl Agent {
         agent.session.record(&json!({
             "type": "session",
             "id": agent.session.id,
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": env!("KILLI_VERSION"),
             "cwd": cwd,
             "model": agent.client.model.alias,
             "context_window": agent.client.model.context_window,
@@ -145,11 +145,11 @@ impl Agent {
         if let Some(version) = loaded
             .version
             .as_deref()
-            .filter(|version| *version != env!("CARGO_PKG_VERSION"))
+            .filter(|version| *version != env!("KILLI_VERSION"))
         {
             (agent.sink)(Event::Notice(format!(
                 "This session was started by killi {version}; you are resuming it with killi {}. Its tool calls and settings may not match this build.",
-                env!("CARGO_PKG_VERSION")
+                env!("KILLI_VERSION")
             )));
         }
         if let Some(logged) = super::restore::logged_cwd(&log)

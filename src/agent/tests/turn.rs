@@ -1422,8 +1422,16 @@ fn queued_messages_can_be_taken_back_for_the_prompt() {
 
 fn peered_agent(name: &str) -> (Agent, live::Registration, crate::test_temp::TempDir) {
     let live_dir = crate::test_temp::TempDir::new(&format!("killi-{name}-live"));
+    let repo = crate::test_temp::TempDir::new(&format!("killi-{name}-repo"));
+    std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
     let mut agent = idle_agent(name, Controls::default(), Rc::new(|_| {}));
-    std::fs::create_dir_all(agent.ctx.cwd().join(".git")).unwrap();
+    let ctx = Rc::get_mut(&mut agent.ctx).unwrap();
+    *ctx.cwd.borrow_mut() = repo.path().to_path_buf();
+    ctx.temp = Some(repo);
     let tree = agent.ctx.cwd().clone();
     let me = live::Registration::open_in(
         &live_dir,

@@ -68,7 +68,7 @@ impl Drop for Unfinished<'_> {
 type Writer = Arc<tokio::sync::Mutex<Box<dyn AsyncWrite + Unpin + Send>>>;
 
 fn initialize_params() -> Value {
-    json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "killi", "version": env!("CARGO_PKG_VERSION")}})
+    json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "killi", "version": env!("KILLI_VERSION")}})
 }
 
 impl Connection {

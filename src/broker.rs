@@ -75,7 +75,7 @@ pub fn socket_path() -> PathBuf {
     // SAFETY: getuid has no preconditions and can't fail.
     let uid = unsafe { libc::getuid() };
     std::env::temp_dir()
-        .join(format!("killi-mcp-{uid}-{}", env!("CARGO_PKG_VERSION")))
+        .join(format!("killi-mcp-{uid}-{}", env!("KILLI_VERSION")))
         .join("broker.sock")
 }
 
@@ -196,13 +196,24 @@ async fn handshake(stream: &mut UnixStream, line: &Attach) -> Result<()> {
     }
 }
 
-async fn start_broker(socket: &Path) -> Result<UnixStream> {
-    std::process::Command::new(std::env::current_exe()?)
+pub(crate) fn socket_from_args(args: &[String]) -> PathBuf {
+    args.first().map(PathBuf::from).unwrap_or_else(socket_path)
+}
+
+fn broker_command(socket: &Path) -> Result<std::process::Command> {
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command
         .arg("mcp-serve")
+        .arg(socket)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .own_session()
+        .own_session();
+    Ok(command)
+}
+
+async fn start_broker(socket: &Path) -> Result<UnixStream> {
+    broker_command(socket)?
         .spawn()
         .context("could not start the MCP broker")?;
     let deadline = Instant::now() + Duration::from_secs(5);

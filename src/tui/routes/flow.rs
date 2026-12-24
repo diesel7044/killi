@@ -61,38 +61,44 @@ impl App {
         }
     }
 
-    pub(super) fn ordered_models(&self, config: &Config) -> Vec<String> {
+    pub(in crate::tui) fn ordered_models(&self, config: &Config) -> Vec<String> {
         let Some(flow) = self.routes.as_ref() else {
             return Vec::new();
         };
-        let known: BTreeSet<&str> = config.models.keys().map(String::as_str).collect();
+        let known = |alias: &str| {
+            let (base, _) = crate::config::split_key_suffix(alias);
+            config.models.contains_key(base) || config.models.contains_key(alias)
+        };
         let mut models: Vec<String> = flow
             .models
             .iter()
-            .filter(|alias| flow.ticked.contains(*alias) && known.contains(alias.as_str()))
+            .filter(|alias| flow.ticked.contains(*alias) && known(alias))
             .cloned()
             .collect();
         for alias in &flow.ticked {
-            if known.contains(alias.as_str()) && !models.contains(alias) {
+            if known(alias) && !models.contains(alias) {
                 models.push(alias.clone());
             }
         }
         models
     }
 
-    pub(super) fn ordered_fallbacks(&self, config: &Config) -> Vec<String> {
+    pub(in crate::tui) fn ordered_fallbacks(&self, config: &Config) -> Vec<String> {
         let Some(flow) = self.routes.as_ref() else {
             return Vec::new();
         };
-        let known: BTreeSet<&str> = config.models.keys().map(String::as_str).collect();
+        let known = |alias: &str| {
+            let (base, _) = crate::config::split_key_suffix(alias);
+            config.models.contains_key(base) || config.models.contains_key(alias)
+        };
         let mut spares: Vec<String> = flow
             .spare
             .iter()
-            .filter(|alias| flow.fallbacks.contains(*alias) && known.contains(alias.as_str()))
+            .filter(|alias| flow.fallbacks.contains(*alias) && known(alias))
             .cloned()
             .collect();
         for alias in &flow.fallbacks {
-            if known.contains(alias.as_str()) && !spares.contains(alias) {
+            if known(alias) && !spares.contains(alias) {
                 spares.push(alias.clone());
             }
         }
@@ -129,6 +135,7 @@ impl App {
                     if entry.models.len() == 1 { "" } else { "s" },
                     entry.models.join(", ")
                 ));
+                self.refresh_delegation_config();
                 if let Ok(config) = Config::load() {
                     self.route_note = Some(route_note(&config));
                     self.open_route_list(&config);
@@ -194,6 +201,8 @@ impl App {
         entry.models.swap(index, to);
         match crate::config::set_route(&path, name, &entry) {
             Ok(()) => {
+                self.refresh_delegation_config();
+                let config = Config::load().unwrap_or(config);
                 self.route_note = Some(route_note(&config));
                 self.routes = Some(RouteFlow::of(name, &entry));
                 let options = self.route_order_options(name, &entry.models);

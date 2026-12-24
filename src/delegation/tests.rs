@@ -300,10 +300,112 @@ fn neighbouring_spares_of_one_model_take_turns_and_steps_keep_their_order() {
         let aliases: Vec<String> = clients.iter().map(|c| c.model.alias.clone()).collect();
         seen.push(aliases);
     }
-    assert_eq!(seen[0], ["test/b", "test/c"]);
-    assert_eq!(seen[1], ["alt/b", "test/c"]);
-    assert_eq!(seen[2], ["test/b", "test/c"]);
-    assert_eq!(seen[3], ["alt/b", "test/c"]);
+    assert_eq!(seen[0], ["test/b", "alt/b", "test/c"]);
+    assert_eq!(seen[1], ["alt/b", "test/b", "test/c"]);
+    assert_eq!(seen[2], ["test/b", "alt/b", "test/c"]);
+    assert_eq!(seen[3], ["alt/b", "test/b", "test/c"]);
+}
+
+#[test]
+fn every_spare_of_one_model_follows_the_first_and_all_failed_ones_are_reachable() {
+    let root = TempDir::new("killi-route-spare-group");
+    let _home = Home::set(root.path());
+    let cfg: Config = toml::from_str(
+        "[providers.one]\ntype = \"openai\"\napi_key = \"k\"\n\n\
+         [providers.two]\ntype = \"openai\"\napi_key = \"k\"\n\n\
+         [providers.three]\ntype = \"openai\"\napi_key = \"k\"\n\n\
+         [models.\"one/m\"]\nprovider = \"one\"\nmodel = \"m\"\n\n\
+         [models.\"two/m\"]\nprovider = \"two\"\nmodel = \"m\"\n\n\
+         [models.\"three/m\"]\nprovider = \"three\"\nmodel = \"m\"\n\n\
+         [routes.code]\npurpose = \"Writes\"\nmodels = [\"one/m\"]\nspare = [\"two/m\", \"three/m\"]\n",
+    )
+    .unwrap();
+    let delegation = Delegation::for_session(cfg);
+    let none = HashSet::new();
+    let aliases = |failed: &[&str]| {
+        let failed: HashSet<String> = failed.iter().map(|s| s.to_string()).collect();
+        delegation
+            .candidates("code", false, &none, &failed)
+            .unwrap()
+            .iter()
+            .map(|c| c.model.alias.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(aliases(&[]), ["one/m", "two/m", "three/m"]);
+    let after_one = aliases(&["one/m"]);
+    assert_eq!(after_one.len(), 2);
+    assert!(after_one.contains(&"two/m".to_string()));
+    assert!(after_one.contains(&"three/m".to_string()));
+    assert_eq!(aliases(&["one/m", "two/m"]), ["three/m"]);
+}
+
+#[test]
+fn pinned_keys_are_distinct_candidates_but_share_local_guard_identity() {
+    let root = TempDir::new("killi-route-key-suffix");
+    let _home = Home::set(root.path());
+    crate::config::KeyRing::forget("keys-route-dedup");
+    let cfg: Config = toml::from_str(
+        "[providers.keys-route-dedup]\ntype = \"openai\"\napi_key = \"one\"\napi_keys = [\"two\"]\n\n\
+         [models.\"keys-route-dedup/m\"]\nprovider = \"keys-route-dedup\"\nmodel = \"m\"\nslots = 1\n\n\
+         [routes.code]\npurpose = \"Writes\"\nmodels = [\"keys-route-dedup/m#1\", \"keys-route-dedup/m#2\"]\n",
+    )
+    .unwrap();
+    let delegation = Delegation::for_session(cfg);
+    let none = HashSet::new();
+    let clients = delegation.candidates("code", false, &none, &none).unwrap();
+    assert_eq!(
+        clients
+            .iter()
+            .map(|c| c.model.api_key.clone())
+            .collect::<Vec<_>>(),
+        ["one", "two"]
+    );
+    let first = delegation
+        .config()
+        .resolve(Some("keys-route-dedup/m#1"))
+        .unwrap();
+    let second = delegation
+        .config()
+        .resolve(Some("keys-route-dedup/m#2"))
+        .unwrap();
+    let _guard = local_guard(&first).unwrap();
+    assert!(local_busy(&second));
+}
+
+#[test]
+fn a_pinned_rest_rests_only_that_key_and_an_unpinned_rest_covers_every_key() {
+    let root = TempDir::new("killi-route-rest-key");
+    let _home = Home::set(root.path());
+    crate::config::KeyRing::forget("keys-route-rest");
+    let cfg: Config = toml::from_str(
+        "[providers.keys-route-rest]\ntype = \"openai\"\napi_key = \"one\"\napi_keys = [\"two\"]\n\n\
+         [models.\"keys-route-rest/m\"]\nprovider = \"keys-route-rest\"\nmodel = \"m\"\n\n\
+         [routes.code]\npurpose = \"Writes\"\nmodels = [\"keys-route-rest/m#1\", \"keys-route-rest/m#2\"]\n",
+    )
+    .unwrap();
+    let delegation = Delegation::for_session(cfg);
+    let none = HashSet::new();
+    mark_rested("keys-route-rest/m#1", 60);
+    let rested = rested_models();
+    assert!(rested.contains("keys-route-rest/m#1"));
+    assert!(!rested.contains("keys-route-rest/m"));
+    let clients = delegation
+        .candidates("code", false, &rested, &none)
+        .unwrap();
+    assert_eq!(
+        clients
+            .iter()
+            .map(|c| c.model.key_number)
+            .collect::<Vec<_>>(),
+        [Some(2)]
+    );
+    mark_rested("keys-route-rest/m", 60);
+    let rested = rested_models();
+    assert!(
+        delegation
+            .candidates("code", false, &rested, &none)
+            .is_err()
+    );
 }
 
 #[test]

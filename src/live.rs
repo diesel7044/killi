@@ -116,7 +116,7 @@ pub fn join(
     let started = now();
     let entry = Entry {
         pid,
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: env!("KILLI_VERSION").to_string(),
         cwd: cwd.to_path_buf(),
         tree: work_tree(cwd),
         started,

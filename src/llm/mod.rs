@@ -76,7 +76,7 @@ impl Attempts {
 
 const EXCERPT_BYTES: usize = 8_192;
 
-pub const USER_AGENT: &str = concat!("killi/", env!("CARGO_PKG_VERSION"));
+pub const USER_AGENT: &str = concat!("killi/", env!("KILLI_VERSION"));
 
 #[derive(Clone)]
 pub struct Client {

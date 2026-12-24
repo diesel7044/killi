@@ -1,5 +1,4 @@
 mod agent;
-mod delegation;
 mod models;
 mod provider;
 mod routes;

@@ -222,6 +222,7 @@ pub(super) struct App {
 
     pub(super) routes: Option<RouteFlow>,
     pub(super) route_note: Option<String>,
+    pub(super) delegation: Option<Rc<crate::delegation::Delegation>>,
     pub(super) image: Option<ImageFlow>,
 
     pub(super) image_gen: Option<PendingImage>,

@@ -117,22 +117,28 @@ Examples:
 const ROUTE: &str = "\
 Routes name which models a worker may use, and what each route is for. A route has a name,
 a one-line purpose (what the main model reads when it chooses), a list of models, optional
-fallbacks tried after them (one spare is written as a string, several as a list; neighbouring
-entries of the same model take turns), and an optional thinking level. With no
-routes, the main model does every task itself. The list can import old agent entries; the old
-lines stay in the config file untouched.
+fallbacks tried after them (one spare is written as a string, several as a list), and an
+optional thinking level. All fallback entries are tried in order, also when several name the
+same model on other providers or pin other keys (provider/model#1, provider/model#2):
+neighbouring entries take turns at being first, a failed pinned entry rests only that key's
+entry, and a 404 or 410 moves to the next entry. With no routes, the main model does every
+task itself. The list can import old agent entries; removing a route also takes out an old
+[delegation.agents.NAME] entry of the same name, so it is not offered again. Other old
+entries stay untouched.
 Forms:
   /route                       Open the list of routes, New route and Import old routes.
   /route <name>                Open that route's edit menu.
 New route asks for a lower-case name (letters, digits and dashes), then its one-line purpose,
 then providers, where Enter opens a provider's models: Space ticks, typing filters, Esc or
 Back keeps the ticks and returns to the providers, so models of several providers can mix.
-Choose Save when done. An existing route can change its purpose, models, model order,
-fallbacks, thinking level, switch off/on, or be removed (once).
+Choose Save when done. An existing route can change its purpose (saved at once), models,
+model order, fallbacks, thinking level, switch off/on, or be removed after one question;
+Esc on a question goes back to the menu and changes nothing.
 On a model row, P marks or clears \"public only\": private data never goes to such a model.
 Saved: ~/.killi/config.toml -> [routes.<name>] (purpose, models, spare, effort, off) and
-[models.\"<alias>\"] public_only. Changes take effect for the next worker; the names and
-purposes are refreshed for new sessions and noted at the end of this session's history.
+[models.\"<alias>\"] public_only. Changes reach the running session: the next worker, also
+during a turn, already uses them; names and purposes are noted at the end of this session's
+history.
 Examples:
   /route
   /route web-search";

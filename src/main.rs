@@ -150,14 +150,14 @@ async fn dispatch(args: Vec<String>) -> Result<ExitCode> {
         Some("logout") => login::logout(args.get(1).map(String::as_str))
             .await
             .map(|()| ExitCode::SUCCESS),
-        Some("mcp-serve") => broker::serve(&broker::socket_path())
+        Some("mcp-serve") => broker::serve(&broker::socket_from_args(&args[1..]))
             .await
             .map(|()| ExitCode::SUCCESS),
         Some("sessions" | "ask" | "tell" | "card" | "send" | "tasks" | "task" | "cancel") => {
             live::command(&args).await
         }
         Some("-V" | "--version") => {
-            printer::say(format_args!("killi {}", env!("CARGO_PKG_VERSION")))?;
+            printer::say(format_args!("killi {}", env!("KILLI_VERSION")))?;
             Ok(ExitCode::SUCCESS)
         }
         Some("-h" | "--help") => {
@@ -490,7 +490,7 @@ async fn run_once(
         let line = format!(
             "{}killi {} · {}{info}{}\n",
             p.dim,
-            env!("CARGO_PKG_VERSION"),
+            env!("KILLI_VERSION"),
             agent.model_alias_with_key(),
             p.reset
         );

@@ -67,6 +67,7 @@ pub async fn run(config: Config, start: Start, until_done: Option<u32>) -> Resul
     }
     let mut snapshots = Snapshots::new(&cwd);
     let mut app = App::new(&agent, controls.clone(), &cwd, session.skills().clone());
+    app.delegation = Some(session.delegation());
     if let Some(from) = &start.from {
         app.opened_from = from.clone();
     }

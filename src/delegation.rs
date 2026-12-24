@@ -95,6 +95,15 @@ fn model_key(model: &ResolvedModel) -> String {
     )
 }
 
+fn candidate_key(model: &ResolvedModel) -> String {
+    format!(
+        "{}|{}|{}",
+        model.alias_with_key(),
+        model.model,
+        model.base_url.trim_end_matches('/')
+    )
+}
+
 pub fn local_guard(model: &ResolvedModel) -> Option<LocalGuard> {
     if model.slots != Some(1) {
         return None;
@@ -121,6 +130,10 @@ impl Delegation {
         Self {
             config: RefCell::new(config),
         }
+    }
+
+    pub fn set_config(&self, config: Config) {
+        *self.config.borrow_mut() = config;
     }
 
     #[cfg(test)]
@@ -190,7 +203,10 @@ impl Delegation {
             }
         }
         for step in spare_steps(&entry.spare) {
-            order.push(step[turn % step.len()].clone());
+            let start = turn % step.len();
+            for offset in 0..step.len() {
+                order.push(step[(start + offset) % step.len()].clone());
+            }
         }
         if order.is_empty() {
             return Err(format!("Route `{route}` has no models yet: /route."));
@@ -226,7 +242,7 @@ impl Delegation {
             if let Some(effort) = &entry.effort {
                 model.set_thinking(config.thinking_for_effort(&model.alias, effort));
             }
-            let identity = model_key(&model);
+            let identity = candidate_key(&model);
             if !seen.insert(identity.clone()) {
                 continue;
             }
@@ -361,7 +377,7 @@ pub fn mark_rested(alias: &str, secs: u64) {
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
     map.retain(|_, until| *until > now_secs());
-    map.insert(crate::config::split_key_suffix(alias).0.to_string(), until);
+    map.insert(alias.to_string(), until);
     if let Ok(text) = serde_json::to_string(&map) {
         let _ = crate::fs_atomic::write(&path, text.as_bytes(), None);
     }
