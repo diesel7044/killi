@@ -19,6 +19,7 @@ import platform
 import pty
 import re
 import select
+import shutil
 import signal
 import socket
 import struct
@@ -262,6 +263,11 @@ def main():
         return 1
     version, work_arg = sys.argv[1], sys.argv[2]
     killi = sys.argv[3] if len(sys.argv) == 4 else "killi"
+    resolved = shutil.which(killi)
+    if resolved is None:
+        print(f"FAIL {host}: killi not found: {killi}")
+        return 1
+    killi = resolved
     work = Path(work_arg).expanduser().resolve()
     fake = Path(__file__).with_name("fake_llm.py")
     port = number("KILLI_CHECK_PORT", 0, integer=True) or free_port()
@@ -279,6 +285,7 @@ def main():
         config_path.parent.mkdir(parents=True, exist_ok=True)
         project.mkdir(parents=True, exist_ok=True)
         config_path.write_text(CONFIG.format(port=port))
+        (config_path.parent / "command-guide.json").write_text('{"command": "killi"}\n')
 
         env = child_env(work)
         shown = read_version(killi, env, timeout)
