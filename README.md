@@ -41,3 +41,7 @@ Type `/` for the command menu, `/help <command>` for one command, and `/help` fo
 | `scripts/` | Build, test, and install scripts. |
 | `tests/` | Rust integration tests and the capability tasks. |
 
+
+## Contact
+
+mike@tolok.us
